@@ -40,6 +40,10 @@ let logger;
 let mainWindow;
 let splashWindow;
 let dxClusterClient, flexRadioClient, augmentedSpotCache;
+// Spot cache statistics are pushed to the UI after each spot, throttled
+const CACHE_HEALTH_MIN_INTERVAL_MS = 1000;
+let lastCacheHealthSent = 0;
+let cacheHealthTimer = null;
 let wsjtClient;
 let wavelogClient;
 let uiManager;
@@ -720,16 +724,13 @@ app.on('ready', () => {
         // Initialize Spot Cache
         augmentedSpotCache = new AugmentedSpotCache(config.augmentedSpotCache.maxSize, logger, config, wavelogClient);
 
-        // Start periodic cache health updates to the UI
+        // Cache statistics are sent after each spot (see sendCacheHealthThrottled).
+        // This timer keeps the UI current when no spots arrive: once shortly
+        // after start, then every 5 minutes.
         setTimeout(() => {
           if (augmentedSpotCache) {
-            const healthStatus = augmentedSpotCache.getHealthStatus();
-            uiManager.sendCacheHealthUpdate(healthStatus);
-
-            setInterval(() => {
-              const healthStatus = augmentedSpotCache.getHealthStatus();
-              uiManager.sendCacheHealthUpdate(healthStatus);
-            }, 300000); // Update every 5 minutes
+            sendCacheHealth();
+            setInterval(sendCacheHealth, 300000);
           }
         }, 5000);
 
@@ -1036,6 +1037,34 @@ function drainPending() {
 }
 
 /**
+ * Sends the current spot cache statistics to the UI.
+ */
+function sendCacheHealth() {
+  if (!augmentedSpotCache || !uiManager) return;
+  lastCacheHealthSent = Date.now();
+  uiManager.sendCacheHealthUpdate(augmentedSpotCache.getHealthStatus());
+}
+
+/**
+ * Sends the cache statistics at most once per CACHE_HEALTH_MIN_INTERVAL_MS.
+ * The first call in a quiet period sends at once; calls inside the interval
+ * are folded into one trailing send, so the UI always ends on the latest
+ * numbers without redrawing for every spot on a busy cluster.
+ */
+function sendCacheHealthThrottled() {
+  if (cacheHealthTimer) return;
+  const wait = CACHE_HEALTH_MIN_INTERVAL_MS - (Date.now() - lastCacheHealthSent);
+  if (wait <= 0) {
+    sendCacheHealth();
+    return;
+  }
+  cacheHealthTimer = setTimeout(() => {
+    cacheHealthTimer = null;
+    sendCacheHealth();
+  }, wait);
+}
+
+/**
  * Attaches event listeners for DXClusterClient and FlexRadioClient.
  */
 function attachEventListeners() {
@@ -1085,6 +1114,7 @@ function attachEventListeners() {
         await flexRadioClient.sendSpot(spot);
       }
       uiManager.sendSpotUpdate(spot);
+      sendCacheHealthThrottled();
     } catch (e) {
       logger.error(`Error processing spot: ${e.message}`);
     }
