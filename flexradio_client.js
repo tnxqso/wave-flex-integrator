@@ -34,6 +34,10 @@ module.exports = class FlexRadioClient extends EventEmitter {
     this.handleStationMap = new Map();
     this.isReconnecting = false;
     this.connected = false;
+    // True once the post-connect 'spot clear' and 'sub spot all' have completed.
+    // Spots added before that would be wiped by 'spot clear' on the radio while
+    // staying in our lookup tables, so sendSpot() waits for this flag.
+    this.spotsReady = false;
 
     this.commandQueue = [];
     this.sendingCommands = false;
@@ -117,6 +121,7 @@ module.exports = class FlexRadioClient extends EventEmitter {
       this.logger.debug('Connected to FlexRadio server.');
       this.connected = true;
       this.isReconnecting = false;
+      this.spotsReady = false;
 
       setTimeout(() => {
         this.queueCommand('sub slice all', (response) => {
@@ -125,8 +130,20 @@ module.exports = class FlexRadioClient extends EventEmitter {
             this.logger.debug(`Response to sub client all: ${response}`);
             this.queueCommand('spot clear', (response) => {
               this.logger.debug(`Response to spot clear: ${response}`);
+              // The radio no longer holds any of our spots, and 'removed' events
+              // for spots of other clients may have been missed while we were
+              // disconnected. Start from empty tables; 'sub spot all' repopulates
+              // the spots of other clients.
+              this.flexSpotsByID.clear();
+              this.flexSpotsBySpotID.clear();
               this.queueCommand('sub spot all', (response) => {
                 this.logger.debug(`Response to sub spot all: ${response}`);
+                // Only open the gate if this is still a live session; the
+                // callback also runs with 'Client not connected' after a drop.
+                if (this.connected) {
+                  this.spotsReady = true;
+                  this.logger.debug('Spot handling ready.');
+                }
               });
             });
           });
@@ -146,6 +163,7 @@ module.exports = class FlexRadioClient extends EventEmitter {
         this.logger.error(`Unexpected FlexRadio socket error: ${err.message}`);
       }
       this.connected = false;
+      this.spotsReady = false;
       this.flexClient.destroy();
 
       this.emit('error', err);
@@ -166,6 +184,7 @@ module.exports = class FlexRadioClient extends EventEmitter {
         this.logger.warn('FlexRadio connection closed. Retrying in 5 seconds...');
       }
       this.connected = false;
+      this.spotsReady = false;
       this.flexClient.destroy();
 
       this.emit('disconnected');
@@ -200,9 +219,11 @@ module.exports = class FlexRadioClient extends EventEmitter {
     const pendingCommand = this.flexPendingCommands[seqNum];
     if (pendingCommand) {
       this.logger.debug(`Received response for command C${seqNum}: ${response}`);
-      pendingCommand.callback(response);
+      // Settle before calling back: if the callback throws, the timeout must
+      // not fire later and run it a second time.
       clearTimeout(pendingCommand.timeout);
       delete this.flexPendingCommands[seqNum];
+      pendingCommand.callback(response);
     } else {
       this.logger.warn(`Received response for unknown command C${seqNum}: ${response}`);
     }
@@ -560,17 +581,26 @@ module.exports = class FlexRadioClient extends EventEmitter {
       callback: callback,
       timeout: setTimeout(() => {
         this.logger.error(`Timeout waiting for response to command C${seqNum}`);
+        delete this.flexPendingCommands[seqNum];
         if (typeof callback === 'function') {
           callback('Timeout');
         }
-        delete this.flexPendingCommands[seqNum];
       }, this.config.flexRadio.commandTimeout || 15000),
     };
 
+    // Each command settles exactly once (reply, timeout, write error or
+    // disconnect): whichever path runs first removes the pending entry, and the
+    // others only act while it is still there. A second callback would start a
+    // second processCommandQueue() chain running in parallel with the first.
     this.logger.debug(`Sending command: ${fullCommand}`);
     this.flexClient.write(fullCommand + '\n', (err) => {
       if (err) {
         this.logger.error(`Error sending command "${fullCommand}": ${err.message}`);
+        const pending = this.flexPendingCommands[seqNum];
+        if (!pending) {
+          return;
+        }
+        clearTimeout(pending.timeout);
         delete this.flexPendingCommands[seqNum];
         if (typeof callback === 'function') {
           callback(`Error sending command: ${err.message}`);
@@ -591,6 +621,14 @@ module.exports = class FlexRadioClient extends EventEmitter {
         this.logger.warn('FlexRadio is not connected. Cannot send spot. (Warning suppressed for 120s)');
         this.lastConnectionWarningTime = now;
       }
+      return;
+    }
+
+    if (!this.spotsReady) {
+      // Connected, but the post-connect 'spot clear' has not run yet. A spot
+      // added now would be wiped from the radio, so skip it; the cluster will
+      // usually re-spot active stations within minutes.
+      this.logger.debug(`Spot handling not ready yet. Skipping spot for ${processedSpot.spotted}.`);
       return;
     }
 
@@ -1008,6 +1046,7 @@ module.exports = class FlexRadioClient extends EventEmitter {
         this.logger.info('Disconnecting from FlexRadio server.');
         this.shouldReconnect = false;
         this.connected = false;
+        this.spotsReady = false;
         this.isDisconnecting = true;
 
         this.queueCommand('spot clear', (response) => {
