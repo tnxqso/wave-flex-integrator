@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeImage, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeImage, Notification, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -44,6 +44,8 @@ let dxClusterClient, flexRadioClient, augmentedSpotCache;
 const CACHE_HEALTH_MIN_INTERVAL_MS = 1000;
 let lastCacheHealthSent = 0;
 let cacheHealthTimer = null;
+// The network is typically up 3-4 s after resume (measured 2026-12-24)
+const RESUME_RECONNECT_DELAY_MS = 5000;
 let wsjtClient;
 let wavelogClient;
 let uiManager;
@@ -1084,7 +1086,8 @@ function attachEventListeners() {
     logger.info('Logged in to DXCluster');
 
     try {
-      await dxClusterClient.sendCommandsAfterLogin();
+      // The connection can be lost during the roughly ten seconds this takes
+      if (!(await dxClusterClient.sendCommandsAfterLogin())) return;
     } catch (err) {
       logger.error(`Error sending commands after login: ${err.message}`);
     }
@@ -1417,7 +1420,9 @@ function main() {
         dxHost !== '' &&
         dxCallsignConfigured
       ) {
-        dxClusterClient.connect();
+        dxClusterClient.connect().catch((err) => {
+          logger.error(`DX Cluster connection attempt failed: ${err.message}`);
+        });
       } else {
         if (!config.dxCluster?.enabled) {
             logger.info('DX Cluster is disabled in configuration. Skipping connection.');
@@ -1427,6 +1432,15 @@ function main() {
             // Optional: You could send a specific error status here too if desired
         }
       }
+
+      // Connections seldom survive a suspend, but the sockets still look open.
+      // Both calls do nothing for a client that was never started.
+      powerMonitor.on('resume', () => {
+        if (isShuttingDown) return;
+        logger.info('System resumed from suspend. Reconnecting to DX Cluster and FlexRadio.');
+        if (dxClusterClient) dxClusterClient.reconnect(RESUME_RECONNECT_DELAY_MS);
+        if (flexRadioClient) flexRadioClient.reconnect(RESUME_RECONNECT_DELAY_MS);
+      });
 
       // Auto-open QSO Assistant?
       if (config.application?.autoOpenQSO) {

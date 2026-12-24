@@ -5,6 +5,12 @@ const events = require('events');
 const util = require('util');
 const sleep = util.promisify(setTimeout);
 
+// WFI mostly just listens to the cluster, so without keepalive a connection that
+// died silently (typically while the computer was suspended) looks open forever.
+const KEEPALIVE_IDLE_MS = 60000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 10000;
+const PRIMARY_RETRY_MS = 5000;
+
 /**
  * DXClusterClient class responsible for connecting to a DX Cluster server,
  * handling login, parsing incoming data, and emitting events for spots and messages.
@@ -34,6 +40,7 @@ class DXClusterClient extends events.EventEmitter {
     this.loginPrompt = config.dxCluster.loginPrompt || 'login:';
     this.loginSuccessMessages = config.dxCluster.loginSuccessMessages || ['Welcome', 'de '];
     this.loginTimeout = config.dxCluster.loginTimeout || 10000;
+    this.connectTimeout = config.dxCluster.connectTimeout || DEFAULT_CONNECT_TIMEOUT_MS;
 
     // Server Configs
     this.primaryHost = config.dxCluster.host || '127.0.0.1';
@@ -47,8 +54,12 @@ class DXClusterClient extends events.EventEmitter {
     this.usingBackup = false;
 
     this.loginTimer = null;
-    this.shouldReconnect = true; 
-    this.isReconnecting = false;
+    this.shouldReconnect = true;
+    this.started = false;
+    // One extra try on the primary after reconnect(), before the backup is used
+    this.retryPrimary = false;
+    // The only pending connection attempt, if any (failover, retry or resume)
+    this.reconnectTimer = null;
     this.reconnectDelay = config.dxCluster.reconnect.maxDelay || 5000;
     this.commandsSent = false;
   }
@@ -61,51 +72,71 @@ class DXClusterClient extends events.EventEmitter {
       return Promise.reject(new Error('You must specify a callsign'));
     }
 
-    if (this.status.connected || this.isReconnecting) {
+    if (!this.shouldReconnect) {
+      this.logger.debug('DX Cluster client is closed. Not connecting.');
+      return Promise.resolve();
+    }
+
+    // this.socket is set for the whole life of an attempt, also before TCP is up
+    if (this.socket || this.reconnectTimer) {
       this.logger.warn('A DX Cluster connection or reconnection attempt is already in progress.');
       return Promise.resolve();
     }
 
-    // Note: We do NOT use removeAllListeners('loggedin') here anymore to avoid breaking the UI.
-    this.removeAllListeners('logintimeout');
+    this.started = true;
+    this.commandsSent = false;
+    // A partial line from the previous session must not be read as login text
+    this.buffer = '';
 
     return new Promise((resolve, reject) => {
       // Determine which server label to use for logging
       const serverType = this.usingBackup ? 'BACKUP' : 'PRIMARY';
       const serverInfo = `${this.currentHost}:${this.currentPort}`;
-      
-      // Define listeners as named functions so we can remove them specifically on failure
+
       const onLoggedIn = () => {
         this._stopLoginTimer();
+        this.retryPrimary = false;
         this.logger.info(`Login successful on ${serverType} DX Cluster server [${serverInfo}]`);
-        this.commandsSent = false; 
-        
-        // Clean up the timeout listener
         this.removeListener('logintimeout', onLoginTimeout);
-        resolve(); 
+        resolve();
       };
 
       const onLoginTimeout = (err) => {
         this.logger.error(`Login timeout on ${serverType} DX Cluster server [${serverInfo}].`);
-        this.destroy(); 
-        
         // IMPORTANT: Clean up the success listener so it doesn't fire later for the wrong server
         this.removeListener('loggedin', onLoggedIn);
         reject(err);
+        this.destroy();
       };
 
-      // Attach specific listeners for this connection attempt
+      // Attach specific listeners for this connection attempt. Do NOT use
+      // removeAllListeners('loggedin') to clean up: main.js listens to it for the UI.
       this.once('loggedin', onLoggedIn);
       this.once('logintimeout', onLoginTimeout);
 
-      this.socket = net.createConnection({ host: this.currentHost, port: this.currentPort }, () => {
+      const socket = net.createConnection({ host: this.currentHost, port: this.currentPort });
+      this.socket = socket;
+
+      // The login timer starts first when TCP is up. Without this limit an
+      // unreachable server blocks the failover for about two minutes.
+      const connectTimer = setTimeout(() => {
+        socket.destroy(new Error('Connect timeout'));
+      }, this.connectTimeout);
+
+      // Every handler ignores events from a socket that has been replaced, so a
+      // late 'close' cannot reset the state of, or fail over from, a newer session.
+      socket.on('connect', () => {
+        clearTimeout(connectTimer);
+        if (this.socket !== socket) return;
+        socket.setKeepAlive(true, KEEPALIVE_IDLE_MS);
         this.status.connected = true;
         this.status.awaiting_login = true;
         this.logger.info(`Connected to ${serverType} DX Cluster server at ${serverInfo}`);
         this._startLoginTimer();
       });
 
-      this.socket.on('data', (data) => {
+      socket.on('data', (data) => {
+        if (this.socket !== socket || !this.shouldReconnect) return; // Replaced or closed
         try {
           this._handleData(data);
         } catch (error) {
@@ -113,18 +144,23 @@ class DXClusterClient extends events.EventEmitter {
         }
       });
 
-      this.socket.on('close', () => {
-        // If socket closes before login, ensure we clean up the pending listeners
+      socket.on('close', () => {
+        // Clean up this attempt even if the socket has been replaced
+        clearTimeout(connectTimer);
         this.removeListener('loggedin', onLoggedIn);
         this.removeListener('logintimeout', onLoginTimeout);
+        reject(new Error('Connection closed before login')); // No effect after login
 
+        if (this.socket !== socket) return;
+        this.socket = null;
         this._handleSocketClose(serverType);
         if (this.shouldReconnect) {
-            this.handleFailoverOrReconnect();
+          this.handleFailoverOrReconnect();
         }
       });
 
-      this.socket.on('error', (err) => {
+      socket.on('error', (err) => {
+        if (this.socket !== socket) return;
         this.logger.error(`DX Cluster socket error on ${serverType} (${serverInfo}): ${err.message}`);
         this._handleSocketError(err);
       });
@@ -155,8 +191,11 @@ class DXClusterClient extends events.EventEmitter {
       this.buffer = ''; 
     }
 
+    // The welcome banner may contain the success text, so it only counts once the
+    // callsign has been sent
     if (
       !this.status.logged_in &&
+      !this.status.awaiting_login &&
       this.loginSuccessMessages.some((msg) => this.buffer.includes(msg))
     ) {
       this.status.logged_in = true;
@@ -190,18 +229,67 @@ class DXClusterClient extends events.EventEmitter {
 
   close() {
     this.shouldReconnect = false;
+    this._cancelReconnectTimer();
     if (this.socket) {
       this.socket.end();
     }
     this._resetState();
   }
 
+  /**
+   * Drops the current connection. The socket's 'close' event then starts the
+   * normal failover, unless close() has been called.
+   */
   destroy() {
-    this.shouldReconnect = true; 
     if (this.socket) {
       this.socket.destroy();
     }
     this._resetState();
+  }
+
+  /**
+   * Abandons the current connection or attempt and connects to the primary
+   * server after a delay. Used after system resume, when the old connection is
+   * most likely dead without the operating system having noticed.
+   * @param {number} delayMs - Time to let the network come up first.
+   */
+  reconnect(delayMs = 0) {
+    if (!this.started || !this.shouldReconnect) return;
+
+    const oldSocket = this.socket;
+    this.socket = null; // Makes the old socket's remaining events stale
+    if (oldSocket) {
+      oldSocket.destroy();
+      this._resetState();
+      this.emit('close');
+    }
+
+    this._usePrimary();
+    this.retryPrimary = true;
+    this.logger.info(`Reconnecting to PRIMARY DX Cluster server (${this.primaryHost}) in ${delayMs / 1000} seconds...`);
+    this._scheduleConnect(delayMs, 'DX Cluster reconnection attempt failed');
+  }
+
+  _usePrimary() {
+    this.usingBackup = false;
+    this.currentHost = this.primaryHost;
+    this.currentPort = this.primaryPort;
+  }
+
+  _cancelReconnectTimer() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  /**
+   * Schedules the next connection attempt, replacing any pending one.
+   */
+  _scheduleConnect(delayMs, failureText) {
+    this._cancelReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect().catch((err) => this.logger.error(`${failureText}: ${err.message}`));
+    }, delayMs);
   }
 
   _resetState() {
@@ -247,6 +335,15 @@ class DXClusterClient extends events.EventEmitter {
    * Smart logic to handle failover or standard reconnect.
    */
   handleFailoverOrReconnect() {
+      // The network may come up late after a resume. Without this the client would
+      // move to the backup, and stay there, because of a few seconds' delay.
+      if (this.retryPrimary) {
+          this.retryPrimary = false;
+          this.logger.info(`Trying the PRIMARY DX Cluster server once more in ${PRIMARY_RETRY_MS / 1000} seconds...`);
+          this._scheduleConnect(PRIMARY_RETRY_MS, 'DX Cluster reconnection attempt failed');
+          return;
+      }
+
       // If we are currently on Primary, and we have a Backup configured...
       if (!this.usingBackup && this.backupHost && this.backupPort) {
           this.logger.warn(`Primary DX Cluster connection (${this.primaryHost}) failed. Switching to BACKUP DX Cluster server...`);
@@ -254,50 +351,46 @@ class DXClusterClient extends events.EventEmitter {
           this.currentHost = this.backupHost;
           this.currentPort = this.backupPort;
           
-          setTimeout(() => {
-              this.connect().catch(err => this.logger.error(`Backup DX Cluster connection failed: ${err.message}`));
-          }, 1000);
+          this._scheduleConnect(1000, 'Backup DX Cluster connection failed');
           
       } else {
           if (this.usingBackup) {
               this.logger.warn('Backup DX Cluster connection failed. Reverting to PRIMARY DX Cluster server for next attempt.');
           }
           
-          this.usingBackup = false;
-          this.currentHost = this.primaryHost;
-          this.currentPort = this.primaryPort;
-          
+          this._usePrimary();
           this.scheduleReconnect();
       }
   }
 
   scheduleReconnect() {
     if (!this.shouldReconnect) return;
-    if (this.isReconnecting) return;
 
-    this.isReconnecting = true;
     this.logger.info(`Retrying connection to PRIMARY DX Cluster server (${this.primaryHost}) in ${this.reconnectDelay / 1000} seconds...`);
-    
-    setTimeout(() => {
-      this.isReconnecting = false;
-      if (!this.status.connected && this.shouldReconnect) {
-        this.connect().catch((err) => {
-          this.logger.error(`DX Cluster reconnection attempt failed: ${err.message}`);
-        });
-      }
-    }, this.reconnectDelay);
+    this._scheduleConnect(this.reconnectDelay, 'DX Cluster reconnection attempt failed');
   }
 
+  /**
+   * Sends the configured commands, stopping if the session they belong to ends.
+   * @returns {Promise<boolean>} - False if the session was lost on the way.
+   */
   async sendCommandsAfterLogin() {
-    if (this.commandsSent) return;
+    const socket = this.socket;
+    const sessionAlive = () => this.socket === socket && this.status.logged_in;
+
+    if (this.commandsSent) return sessionAlive();
     this.commandsSent = true;
 
     const commands = this.config.dxCluster.commandsAfterLogin;
     if (!commands || commands.length === 0) {
-      return;
+      return sessionAlive();
     }
 
     for (const command of commands) {
+      if (!sessionAlive()) {
+        this.logger.warn('DX Cluster connection lost while sending commands after login.');
+        return false;
+      }
       try {
         this.logger.info(`Sending DX Cluster command: ${command}`);
         this.write(command);
@@ -306,6 +399,7 @@ class DXClusterClient extends events.EventEmitter {
         this.logger.error(`Error sending DX Cluster command "${command}": ${err.message}`);
       }
     }
+    return sessionAlive();
   }
 
   sendDxSpot(freq, callsign, comment) {

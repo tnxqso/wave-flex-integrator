@@ -11,6 +11,11 @@ const fetch = require('node-fetch');
 const utils = require('./utils');
 const WavelogClient = require('./wavelog_client');
 
+const KEEPALIVE_IDLE_MS = 60000;
+// The kernel sends no keepalive probes while written data is unacknowledged, so
+// unanswered commands are what reveals a dead connection once spots are flowing.
+const MAX_CONSECUTIVE_TIMEOUTS = 3;
+
 module.exports = class FlexRadioClient extends EventEmitter {
   /**
    * Creates an instance of FlexRadioClient.
@@ -41,9 +46,14 @@ module.exports = class FlexRadioClient extends EventEmitter {
 
     this.commandQueue = [];
     this.sendingCommands = false;
+    this.queueTimer = null;
+    this.consecutiveTimeouts = 0;
 
     this.shouldReconnect = true;
+    this.started = false;
+    this.reconnectTimer = null;
     this.isDisconnecting = false;
+    this.finishDisconnect = null;
     this.activeTXSlices = null;
     this.lastConnectionWarningTime = 0;
 
@@ -99,11 +109,17 @@ module.exports = class FlexRadioClient extends EventEmitter {
       return;
     }
 
-    if (this.flexClient && !this.flexClient.destroyed) {
+    if (!this.shouldReconnect) {
+      this.logger.debug('FlexRadio client is disconnected for good. Not connecting.');
+      return;
+    }
+
+    if (this.reconnectTimer || (this.flexClient && !this.flexClient.destroyed)) {
       this.logger.warn('A FlexRadio connection or reconnection attempt is already in progress.');
       return;
     }
 
+    this.started = true;
     this.initiateConnection();
   }
 
@@ -114,9 +130,13 @@ module.exports = class FlexRadioClient extends EventEmitter {
   initiateConnection() {
     const { host, port } = this.config.flexRadio;
 
-    this.flexClient = new net.Socket();
+    // Every handler ignores events from a socket that has been replaced
+    const socket = new net.Socket();
+    this.flexClient = socket;
 
-    this.flexClient.connect(port, host, () => {
+    socket.connect(port, host, () => {
+      if (this.flexClient !== socket) return;
+      socket.setKeepAlive(true, KEEPALIVE_IDLE_MS);
       // main.js logs the user-facing "Connected" line once the session is set up
       this.logger.debug('Connected to FlexRadio server.');
       this.connected = true;
@@ -124,6 +144,8 @@ module.exports = class FlexRadioClient extends EventEmitter {
       this.spotsReady = false;
 
       setTimeout(() => {
+        // The connection may have been lost during the wait
+        if (this.flexClient !== socket || !this.connected) return;
         this.queueCommand('sub slice all', (response) => {
           this.logger.debug(`Response to sub slice all: ${response}`);
           this.queueCommand('sub client all', (response) => {
@@ -152,30 +174,38 @@ module.exports = class FlexRadioClient extends EventEmitter {
       }, 2000);
     });
 
-    this.flexClient.on('data', (data) => {
+    socket.on('data', (data) => {
+      if (this.flexClient !== socket) return;
+      this.consecutiveTimeouts = 0;
       this.processData(data);
     });
 
-    this.flexClient.on('error', (err) => {
+    socket.on('error', (err) => {
+      if (this.flexClient !== socket) return;
+      if (this.isDisconnecting) {
+        this.logger.debug(`FlexRadio socket error during disconnect: ${err.message}`);
+        return; // 'close' follows and completes the disconnect
+      }
       if (['ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH'].includes(err.code)) {
         this.logger.warn(`FlexRadio is not available (${err.code}). Retrying in 5 seconds...`);
       } else {
         this.logger.error(`Unexpected FlexRadio socket error: ${err.message}`);
       }
-      this.connected = false;
-      this.spotsReady = false;
-      this.flexClient.destroy();
+      this._resetSession();
+      socket.destroy();
 
       this.emit('error', err);
 
       this.scheduleReconnect();
     });
 
-    this.flexClient.on('close', (hadError) => {
+    socket.on('close', (hadError) => {
       if (this.isDisconnecting) {
         this.logger.info('FlexRadio connection closed after intentional disconnect.');
+        if (this.finishDisconnect) this.finishDisconnect();
         return;
       }
+      if (this.flexClient !== socket) return;
 
       if (hadError) {
         // The 'error' handler has already logged the cause and scheduled a reconnect
@@ -183,14 +213,69 @@ module.exports = class FlexRadioClient extends EventEmitter {
       } else {
         this.logger.warn('FlexRadio connection closed. Retrying in 5 seconds...');
       }
-      this.connected = false;
-      this.spotsReady = false;
-      this.flexClient.destroy();
+      this._resetSession();
+      socket.destroy();
 
       this.emit('disconnected');
 
       this.scheduleReconnect();
     });
+  }
+
+  /**
+   * Clears everything that belongs to a lost connection, so that neither its
+   * queued commands nor its timers leak into the next one.
+   */
+  _resetSession() {
+    this.connected = false;
+    this.spotsReady = false;
+
+    for (const [seqNum, pending] of Object.entries(this.flexPendingCommands)) {
+      clearTimeout(pending.timeout);
+      delete this.flexPendingCommands[seqNum];
+      if (typeof pending.callback === 'function') {
+        try {
+          pending.callback('Connection lost');
+        } catch (error) {
+          this.logger.error(`Error in callback for command C${seqNum}: ${error.message}`);
+        }
+      }
+    }
+
+    // Last, because the callbacks above may queue commands and start the timer
+    clearTimeout(this.queueTimer);
+    this.queueTimer = null;
+    this.commandQueue = [];
+    this.sendingCommands = false;
+    this.flexBuffer = '';
+    this.consecutiveTimeouts = 0;
+
+    // A QSY that was waiting for this session must not be reported as done
+    clearTimeout(this.qsyTimer);
+    this.qsyTimer = null;
+    this.pendingQsy = null;
+  }
+
+  /**
+   * Abandons the current connection or attempt and connects again after a delay.
+   * Used after system resume, when the old connection is most likely dead
+   * without the operating system having noticed.
+   * @param {number} delayMs - Time to let the network come up first.
+   */
+  reconnect(delayMs = 0) {
+    if (!this.started || !this.shouldReconnect) return;
+
+    const wasConnected = this.connected;
+    const oldSocket = this.flexClient;
+    this.flexClient = null; // Makes the old socket's remaining events stale
+    if (oldSocket) oldSocket.destroy();
+    this._resetSession();
+    if (wasConnected) this.emit('disconnected');
+
+    this.logger.info(`Reconnecting to FlexRadio in ${delayMs / 1000} seconds...`);
+    clearTimeout(this.reconnectTimer);
+    this.isReconnecting = false;
+    this.scheduleReconnect(delayMs);
   }
 
 /**
@@ -490,7 +575,7 @@ module.exports = class FlexRadioClient extends EventEmitter {
   /**
    * Schedules a reconnection attempt after a delay.
    */
-  scheduleReconnect() {
+  scheduleReconnect(delayMs = 5000) {
     if (!this.shouldReconnect) {
       this.logger.info('Reconnection not scheduled due to manual disconnect.');
       return;
@@ -504,13 +589,14 @@ module.exports = class FlexRadioClient extends EventEmitter {
 
     this.isReconnecting = true;
     // The caller has already logged a warning that says a retry follows
-    this.logger.debug('Retrying connection to FlexRadio in 5 seconds...');
-    setTimeout(() => {
+    this.logger.debug(`Retrying connection to FlexRadio in ${delayMs / 1000} seconds...`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
       if (!this.connected && this.shouldReconnect) {
         this.initiateConnection();
       }
       this.isReconnecting = false;
-    }, 5000);
+    }, delayMs);
   }
 
   /**
@@ -549,7 +635,7 @@ module.exports = class FlexRadioClient extends EventEmitter {
       if (callback) {
         callback(response);
       }
-      setTimeout(() => this.processCommandQueue(), 200);
+      this.queueTimer = setTimeout(() => this.processCommandQueue(), 200);
     });
   }
 
@@ -584,6 +670,11 @@ module.exports = class FlexRadioClient extends EventEmitter {
         delete this.flexPendingCommands[seqNum];
         if (typeof callback === 'function') {
           callback('Timeout');
+        }
+        this.consecutiveTimeouts++;
+        if (this.connected && this.consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
+          this.logger.warn(`No response to ${this.consecutiveTimeouts} commands in a row. Dropping the FlexRadio connection.`);
+          this.flexClient.destroy(); // 'close' schedules the reconnect
         }
       }, this.config.flexRadio.commandTimeout || 15000),
     };
@@ -1041,45 +1132,47 @@ module.exports = class FlexRadioClient extends EventEmitter {
    * @returns {Promise<void>} - Resolves when the disconnection is complete.
    */
   disconnect() {
+    // Also when not connected: a pending retry must not outlive the shutdown
+    this.shouldReconnect = false;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+
     return new Promise((resolve) => {
       if (this.flexClient && !this.flexClient.destroyed && this.isConnected()) {
         this.logger.info('Disconnecting from FlexRadio server.');
-        this.shouldReconnect = false;
         this.connected = false;
         this.spotsReady = false;
         this.isDisconnecting = true;
 
-        this.queueCommand('spot clear', (response) => {
-          this.logger.info(`Response to spot clear on disconnect: ${response}`);
-
-          this.flexClient.destroy();
+        // Settles once, whichever comes first: the queued command, the socket
+        // closing or the timeout. shutdown() in main.js waits for this promise.
+        const socket = this.flexClient;
+        const finish = () => {
+          if (this.finishDisconnect !== finish) return;
+          this.finishDisconnect = null;
+          clearTimeout(forceTimer);
           this.flexClient = null;
-
-          for (let seqNum in this.flexPendingCommands) {
-            clearTimeout(this.flexPendingCommands[seqNum].timeout);
-            if (typeof this.flexPendingCommands[seqNum].callback === 'function') {
-              this.flexPendingCommands[seqNum].callback('Disconnected');
-            }
-            delete this.flexPendingCommands[seqNum];
-          }
-
-          this.commandQueue = [];
-          this.sendingCommands = false;
-
+          socket.destroy();
+          this._resetSession();
           this.logger.info('Successfully disconnected from FlexRadio server.');
           resolve();
-        });
-
-        setTimeout(() => {
-          if (this.flexClient && !this.flexClient.destroyed) {
-            this.logger.warn('Forcefully destroying FlexRadio connection after timeout.');
-            this.flexClient.destroy();
-            this.flexClient = null;
-            resolve();
-          }
+        };
+        const forceTimer = setTimeout(() => {
+          this.logger.warn('Forcefully destroying FlexRadio connection after timeout.');
+          finish();
         }, (this.config.flexRadio.commandTimeout || 15000) + 1000);
+        this.finishDisconnect = finish;
+
+        this.queueCommand('spot clear', (response) => {
+          this.logger.info(`Response to spot clear on disconnect: ${response}`);
+          finish();
+        });
       } else {
         this.logger.warn('FlexRadio client is not connected.');
+        if (this.flexClient) {
+          this.isDisconnecting = true;
+          this.flexClient.destroy(); // Stops an attempt that is still in progress
+        }
         resolve();
       }
 
