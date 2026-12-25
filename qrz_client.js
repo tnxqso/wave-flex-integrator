@@ -35,7 +35,8 @@ class QRZClient {
         return false;
       }
     } catch (err) {
-      this.logger.error(`QRZ Login Error: ${err.message}`);
+      // Never log err.message: node-fetch puts the URL in it, which holds the password
+      this.logger.error(`QRZ Login Error: ${err.code || err.name}`);
       return false;
     }
   }
@@ -84,7 +85,8 @@ class QRZClient {
       return null;
 
     } catch (err) {
-      this.logger.error(`QRZ Lookup Error: ${err.message}`);
+      // Never log err.message: the URL in it holds the session key
+      this.logger.error(`QRZ Lookup Error: ${err.code || err.name}`);
       return null;
     }
   }

@@ -430,7 +430,7 @@ class WavelogClient extends EventEmitter {
 
       // Log the payload before sending it
       this.logger.debug(
-        `Sending ADIF payload to Wavelog: ${JSON.stringify(payload)}`
+        `Sending ADIF payload to Wavelog: ${JSON.stringify({ ...payload, key: '[REDACTED]' })}`
       );
 
       const baseURL = this.config.wavelogAPI.URL.replace(/\/$/, '');
@@ -585,6 +585,11 @@ class WavelogClient extends EventEmitter {
 
       const data = await response.json();
       this._recordSuccess();
+      // Wavelog reports some failures with HTTP 200, without any status fields
+      if (!data || data.status === 'failed' || data.error) {
+        this.logger.warn(`Lookup failed: ${data?.reason || data?.error || 'no reason given'}`);
+        return null;
+      }
       return data;
 
     } catch (error) {

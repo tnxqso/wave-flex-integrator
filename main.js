@@ -1238,6 +1238,11 @@ function attachEventListeners() {
           })
           .catch((error) => {
             logger.error(`Error sending ADIF record: ${error.message}`);
+          })
+          .finally(() => {
+            // Not before the upload is done, or a respot would cache the old
+            // status again. A failed upload only costs one extra lookup.
+            augmentedSpotCache.invalidateCallsign(dxCallsign);
           });
       }
     });

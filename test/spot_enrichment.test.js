@@ -1,0 +1,222 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const vm = require('vm');
+const AugmentedSpotCache = require('../augmented_spot_cache');
+const FlexRadioClient = require('../flexradio_client');
+const WavelogClient = require('../wavelog_client');
+const QRZClient = require('../qrz_client');
+const defaultConfig = require('../defaultConfig');
+
+const API_KEY = 'test-key-that-must-not-be-logged';
+
+function quietLogger() {
+  const lines = [];
+  const log = (level) => (...args) => lines.push({ level, msg: args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ') });
+  return { lines, debug: log('debug'), info: log('info'), warn: log('warn'), error: log('error') };
+}
+
+const workedReply = {
+  callsign: 'SM0ABC',
+  dxcc: 'SWEDEN',
+  dxcc_id: '284',
+  dxcc_confirmed: true,
+  dxcc_confirmed_on_band: false,
+  dxcc_confirmed_on_band_mode: false,
+  call_worked: true,
+  lotw_member: false,
+};
+
+// Stand-in for Wavelog. 'reply' is a { status, body } object or a function of the request body.
+async function setup(t, reply, stationIds = [1]) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : null;
+      requests.push({ url: req.url, body });
+      const { status = 200, body: replyBody } = typeof reply === 'function' ? reply(req, body) : reply;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(replyBody));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+
+  const config = JSON.parse(JSON.stringify(defaultConfig));
+  config.wavelogAPI.URL = `http://127.0.0.1:${server.address().port}/index.php`;
+  config.wavelogAPI.apiKey = API_KEY;
+  config.wavelogAPI.station_location_ids = stationIds;
+  const logger = quietLogger();
+  return { requests, config, logger, cache: new AugmentedSpotCache(500, logger, config, null) };
+}
+
+const makeSpot = (overrides = {}) => ({ spotted: 'SM0ABC', spotter: 'SM0XYZ-#', frequency: 14025, message: 'CW', ...overrides });
+
+test('omits station_ids when none are configured', async (t) => {
+  const { cache, requests } = await setup(t, { body: workedReply }, []);
+  await cache.processSpot(makeSpot());
+  assert.ok(!('station_ids' in requests[0].body));
+});
+
+test('sends station_ids when configured', async (t) => {
+  const { cache, requests } = await setup(t, { body: workedReply }, [1, 3]);
+  await cache.processSpot(makeSpot());
+  assert.deepStrictEqual(requests[0].body.station_ids, [1, 3]);
+});
+
+test('a failure reported with HTTP 200 gives no data and is retried after a minute', async (t) => {
+  const { cache, requests } = await setup(t, { body: { status: 'failed', reason: 'no station_profiles' } });
+  const spot = await cache.processSpot(makeSpot());
+  assert.strictEqual(spot.wavelog_augmented_data, null);
+  assert.deepStrictEqual(cache.getAllEnrichedData(), []);
+
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(requests.length, 1);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 61 * 1000 });
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(requests.length, 2);
+});
+
+test('keeps an explicit DXCC status from Wavelog', async (t) => {
+  const { cache } = await setup(t, { body: workedReply });
+  const { wavelog_augmented_data: data } = await cache.processSpot(makeSpot());
+  assert.strictEqual(data.dxcc_confirmed, true);
+  assert.strictEqual(data.dxcc_confirmed_on_band, false);
+  assert.strictEqual(data.dxcc_confirmed_on_band_mode, false);
+});
+
+test('an unresolved DXCC is not shown as needed on the panadapter', async (t) => {
+  const { cache, config, logger } = await setup(t, {
+    body: { ...workedReply, dxcc_id: 0, dxcc_confirmed: false },
+  });
+  const spot = await cache.processSpot(makeSpot());
+  assert.strictEqual(spot.wavelog_augmented_data.dxcc_confirmed, null);
+
+  const client = new FlexRadioClient(config, logger, 'SM0XYZ');
+  t.after(() => clearInterval(client.cleanupTimer)); // Would keep the test process alive
+  const commands = [];
+  client.connected = true;
+  client.spotsReady = true;
+  client.queueCommand = (command) => commands.push(command);
+  client.sendSpot(spot);
+  assert.strictEqual(commands.length, 1);
+  assert.ok(!commands[0].includes('DXCC'));
+});
+
+test('DXCC on band is unknown outside the known bands', async (t) => {
+  const { cache } = await setup(t, { body: workedReply });
+  const spot = await cache.processSpot(makeSpot({ frequency: 144050 }));
+  assert.strictEqual(spot.band, 'Unknown');
+  assert.strictEqual(spot.wavelog_augmented_data.dxcc_confirmed, true);
+  assert.strictEqual(spot.wavelog_augmented_data.dxcc_confirmed_on_band, null);
+});
+
+test('60m spots are looked up as 60m and default to USB', async (t) => {
+  const { cache, requests } = await setup(t, { body: workedReply });
+  const spot = await cache.processSpot(makeSpot({ frequency: 5357, message: '' }));
+  assert.strictEqual(spot.band, '60m');
+  assert.strictEqual(spot.mode, 'USB');
+  assert.strictEqual(requests[0].body.band, '60m');
+});
+
+test('a logged QSO invalidates that callsign only', async (t) => {
+  const { cache, requests } = await setup(t, { body: workedReply });
+  await cache.processSpot(makeSpot());
+  await cache.processSpot(makeSpot({ frequency: 7025 }));
+  await cache.processSpot(makeSpot({ spotted: 'SM0ABCD' }));
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(requests.length, 3);
+
+  cache.invalidateCallsign('sm0abc');
+  assert.deepStrictEqual([...cache.cache.keys()], ['SM0ABCD-20m-CW']);
+  cache.invalidateCallsign(null); // ADIF without a call field
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(requests.length, 4);
+});
+
+test('a lookup in flight when a QSO is logged is not cached', async (t) => {
+  let cache;
+  const env = await setup(t, () => {
+    if (env.requests.length === 1) cache.invalidateCallsign('SM0ABC');
+    return { body: workedReply };
+  });
+  cache = env.cache;
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(cache.cache.size, 0);
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(cache.cache.size, 1);
+});
+
+test('cached lookups expire after 30 minutes', async (t) => {
+  const { cache, requests } = await setup(t, { body: workedReply });
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  await cache.processSpot(makeSpot());
+  t.mock.timers.tick(29 * 60 * 1000);
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(requests.length, 1);
+  t.mock.timers.tick(2 * 60 * 1000);
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(requests.length, 2);
+});
+
+test('the API key is not logged when a spot lookup gets an HTTP error', async (t) => {
+  const { cache, logger, requests } = await setup(t, { status: 500, body: {} });
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(requests[0].body.key, API_KEY); // Still sent to Wavelog
+  assert.ok(logger.lines.some((l) => l.msg.includes('[REDACTED]')));
+  assert.ok(!logger.lines.some((l) => l.msg.includes(API_KEY)));
+});
+
+test('the API key is not logged when a QSO is uploaded', async (t) => {
+  const { config, logger, requests } = await setup(t, (req) => (req.url.includes('station_info')
+    ? { body: [{ station_active: '1', station_id: '1', station_callsign: 'SM0XYZ', station_gridsquare: 'JO89', station_profile_name: 'Home' }] }
+    : { body: { status: 'created', adif_errors: 0 } }));
+  const client = new WavelogClient(config, logger, null);
+  await client.sendAdifToWavelog('<call:6>SM0ABC <band:3>20m <mode:3>FT8 <qso_date:8>20260101 <time_on:6>120000 <eor>');
+  const upload = requests.find((r) => r.url.endsWith('/api/qso'));
+  assert.ok(upload, `no upload was made: ${JSON.stringify(logger.lines)}`);
+  assert.strictEqual(upload.body.key, API_KEY);
+  assert.ok(logger.lines.some((l) => l.msg.includes('[REDACTED]')));
+  assert.ok(!logger.lines.some((l) => l.msg.includes(API_KEY)));
+});
+
+test('a callsign lookup that fails with HTTP 200 returns null', async (t) => {
+  const { config, logger } = await setup(t, { body: { status: 'failed', reason: 'no station_profiles' } });
+  assert.strictEqual(await new WavelogClient(config, logger, null).lookupCallsign('SM0ABC'), null);
+});
+
+test('QRZ credentials are not logged on network errors', async (t) => {
+  const failLookup = (host, options, callback) => callback(Object.assign(new Error('no DNS'), { code: 'ENOTFOUND' }));
+  t.mock.method(require('dns'), 'lookup', failLookup);
+  const logger = quietLogger();
+  const client = new QRZClient({ qrz: { enabled: true, username: 'user', password: 'qrz-secret' } }, logger);
+  await client.lookup('SM0ABC');
+  client.sessionKey = 'session-secret';
+  await client.lookup('SM0ABC');
+  assert.deepStrictEqual(logger.lines.map((l) => l.msg), ['QRZ Login Error: ENOTFOUND', 'QRZ Lookup Error: ENOTFOUND']);
+});
+
+test('the UI shows a spot whose Wavelog lookup failed', () => {
+  // renderer.js needs Electron and a full DOM, so only the two functions are run
+  const source = fs.readFileSync(path.join(__dirname, '../renderer.js'), 'utf8').replace(/\r\n/g, '\n');
+  const extract = (name) => source.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, 'm'))[0];
+  const element = () => ({
+    children: [],
+    classList: { add() {} },
+    setAttribute() {},
+    appendChild(child) { this.children.push(child); },
+  });
+  const list = element();
+  const document = { getElementById: () => list, createElement: element, createTextNode: (text) => ({ text }) };
+  vm.runInNewContext(
+    `${extract('getCountryCodeFromEmoji')}\n${extract('displayNewSpot')}\ndisplayNewSpot(spot);`,
+    { document, spot: { spotted: 'SM0ABC', frequency: 14025, band: '20m', wavelog_augmented_data: null } }
+  );
+  assert.strictEqual(list.children.length, 1);
+});
