@@ -430,7 +430,7 @@ class WavelogClient extends EventEmitter {
 
       // Log the payload before sending it
       this.logger.debug(
-        `Sending ADIF payload to Wavelog: ${JSON.stringify(payload)}`
+        `Sending ADIF payload to Wavelog: ${JSON.stringify({ ...payload, key: '[REDACTED]' })}`
       );
 
       const baseURL = this.config.wavelogAPI.URL.replace(/\/$/, '');
