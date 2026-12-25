@@ -1186,17 +1186,16 @@ function displayNewSpot(spot) {
       spotted,
       frequency,
       band,
-      wavelog_augmented_data: {
-        call_confirmed = undefined,
-        call_confirmed_band = undefined,
-        call_confirmed_band_mode = undefined,
-        call_worked = undefined,
-        call_worked_band = undefined,
-        call_worked_band_mode = undefined,
-        lotw_member = undefined,
-        flag = undefined,
-      } = {},
+      wavelog_augmented_data,
     } = spot;
+
+    // Null when the Wavelog lookup failed, which a destructuring default does not cover
+    const {
+      call_confirmed,
+      call_confirmed_band_mode,
+      lotw_member,
+      flag,
+    } = wavelog_augmented_data || {};
 
     // Convert emoji to country code
     const countryCode = getCountryCodeFromEmoji(flag) || 'default'; // Default flag if invalid

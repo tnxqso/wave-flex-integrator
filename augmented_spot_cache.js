@@ -1,8 +1,12 @@
 'use strict';
 
-const { cleanCallsign } = require('./utils'); // Import cleanCallsign from utils.js
+const { cleanCallsign, freqToBand } = require('./utils');
 const fetch = require('node-fetch'); // Ensure node-fetch is installed and imported
 const { WAVELOG_TIMEOUT_MS } = require('./wavelog_client');
+
+// Cached lookups expire so that QSOs logged and confirmations received directly
+// in Wavelog, which WFI is never told about, show up on later spots.
+const CACHE_TTL_MS = 30 * 60 * 1000;
 
 /**
  * AugmentedSpotCache class responsible for managing augmented spots.
@@ -52,18 +56,7 @@ class AugmentedSpotCache {
       this.logger.error(`Invalid frequency: ${frequencyHz}`);
       return 'Unknown';
     }
-    if (frequencyHz >= 1800000 && frequencyHz < 2000000) return '160m';
-    if (frequencyHz >= 3500000 && frequencyHz < 4000000) return '80m';
-    if (frequencyHz >= 7000000 && frequencyHz < 7300000) return '40m';
-    if (frequencyHz >= 10100000 && frequencyHz < 10150000) return '30m';
-    if (frequencyHz >= 14000000 && frequencyHz < 14350000) return '20m';
-    if (frequencyHz >= 18068000 && frequencyHz < 18168000) return '17m';
-    if (frequencyHz >= 21000000 && frequencyHz < 21450000) return '15m';
-    if (frequencyHz >= 24890000 && frequencyHz < 24990000) return '12m';
-    if (frequencyHz >= 28000000 && frequencyHz < 29700000) return '10m';
-    if (frequencyHz >= 50000000 && frequencyHz < 54000000) return '6m';
-    // Add more bands as needed
-    return 'Unknown'; // Corrected return value
+    return freqToBand(frequencyHz) || 'Unknown';
   }
 
   /**
@@ -128,6 +121,11 @@ class AugmentedSpotCache {
       }
     }
 
+    // 60m uses USB by convention, unlike the other bands below 10 MHz
+    if (freqToBand(frequencyHz) === '60m') {
+      return "USB";
+    }
+
     // If frequency is below 10 MHz, it's LSB; otherwise, it's USB
     if (frequencyHz < 10000000) {
       return "LSB";
@@ -161,11 +159,13 @@ class AugmentedSpotCache {
       this.logger.debug(`Enriching callsign: ${cleanedCallsign} for Spot ID: ${spotId}`);
 
       // Check if enriched data is already in the cache using Spot ID
-      if (this.cache.has(spotId)) {
+      const cached = this.cache.get(spotId);
+      if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
         this.logger.debug(`Augmented Spot Data Cache HIT for Spot ID: ${spotId}`);
         this.cacheHits++;
-        return this.cache.get(spotId);
+        return cached.data;
       } else {
+        this.cache.delete(spotId); // Drop an expired entry; a refresh is then stored as the newest
         this.logger.debug(`Cache MISS for Spot ID: ${spotId}`);
         this.cacheMisses++;
       }
@@ -180,8 +180,14 @@ class AugmentedSpotCache {
         callsign: cleanedCallsign,
         band: band,
         mode: mode,
-        station_ids: this.config.wavelogAPI.station_location_ids,
       };
+
+      // Wavelog treats an empty list as "no stations" and fails the lookup.
+      // Leaving the field out makes it use all stations of the user.
+      const stationIds = this.config.wavelogAPI.station_location_ids;
+      if (Array.isArray(stationIds) && stationIds.length > 0) {
+        payload.station_ids = stationIds;
+      }
 
       // Ensure the URL ends without a trailing slash
       const baseURL = this.config.wavelogAPI.URL.replace(/\/$/, '');
@@ -218,6 +224,20 @@ class AugmentedSpotCache {
         this.logger.error(`Invalid response from Wavelog for Spot ID: ${spotId} (${cleanedCallsign})`);
         return null;
       }
+
+      // Wavelog reports some failures with HTTP 200. Such a reply has no status
+      // fields and must not be read as "not worked, not confirmed".
+      if (result.status === 'failed' || result.error) {
+        this.logger.error(`Wavelog lookup failed for Spot ID: ${spotId} (${cleanedCallsign}): ${result.reason || result.error || 'no reason given'}`);
+        return null;
+      }
+
+      // DXCC status is null (unknown) rather than false when Wavelog could not
+      // resolve the entity, or when the band is not one WFI knows. Only an
+      // explicit false means "needed".
+      const dxccKnown = Number(result.dxcc_id) > 0;
+      const dxccStatus = (value, known) => (known && typeof value === 'boolean' ? value : null);
+      const bandKnown = dxccKnown && band !== 'Unknown';
 
       // Get maxDaysConsideredTrue from configuration
       const maxDaysConsideredTrue = this.config.loTW.max_days_lotw_considered_true;
@@ -259,9 +279,9 @@ class AugmentedSpotCache {
         call_worked_band: result.call_worked_band || false,                       // Worked before on band status
         call_worked_band_mode: result.call_worked_band_mode || false,             // Worked before on band and mode status
         cont: result.cont || '',                                                  // The continent (optional)
-        dxcc_confirmed: result.dxcc_confirmed || false,                           // DXCC confirmed status (boolean)
-        dxcc_confirmed_on_band: result.dxcc_confirmed_on_band || false,           // DXCC confirmed on band (boolean)
-        dxcc_confirmed_on_band_mode: result.dxcc_confirmed_on_band_mode || false, // DXCC confirmed on band and mode (boolean)
+        dxcc_confirmed: dxccStatus(result.dxcc_confirmed, dxccKnown),             // DXCC confirmed status (boolean, null if unknown)
+        dxcc_confirmed_on_band: dxccStatus(result.dxcc_confirmed_on_band, bandKnown), // DXCC confirmed on band (boolean, null if unknown)
+        dxcc_confirmed_on_band_mode: dxccStatus(result.dxcc_confirmed_on_band_mode, bandKnown), // DXCC confirmed on band and mode (boolean, null if unknown)
         dxcc_cqz: result.dxcc_cqz || '',                                          // CQ zone for the DXCC entity
         dxcc_id: result.dxcc_id || '',                                            // DXCC ID (empty string if not provided)
         entity: result.dxcc ? this.toUcWord(result.dxcc) : '',                    // DXCC entity (uppercase first letter)
@@ -284,7 +304,7 @@ class AugmentedSpotCache {
       //console.log(`Enriched data for Spot ID: ${spotId} (${cleanedCallsign}):`, returner);
 
       // Cache the enriched data using Spot ID as the key
-      this.cache.set(spotId, returner);
+      this.cache.set(spotId, { data: returner, cachedAt: Date.now() });
       this.logger.debug(`Cached enriched spot for Spot ID: ${spotId}. Current cache size: ${this.cache.size}/${this.maxSize}`);
 
       // Ensure cache size is within limits
@@ -359,7 +379,22 @@ class AugmentedSpotCache {
    * @returns {Array} - An array of enriched spot data objects.
    */
   getAllEnrichedData() {
-    return Array.from(this.cache.values());
+    return Array.from(this.cache.values(), (entry) => entry.data);
+  }
+
+  /**
+   * Removes all cached entries for a callsign, on every band and mode. Called
+   * after a QSO is logged so the next spot gets a fresh worked status.
+   * @param {string} call - The callsign that was logged.
+   */
+  invalidateCallsign(call) {
+    if (!call) return;
+    const prefix = `${call.toUpperCase()}-`;
+    for (const spotId of this.cache.keys()) {
+      if (spotId.toUpperCase().startsWith(prefix)) {
+        this.cache.delete(spotId);
+      }
+    }
   }
 
   /**
