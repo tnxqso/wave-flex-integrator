@@ -96,7 +96,7 @@ class AugmentedSpotCache {
    * If "CW" is in the message, it's CW.
    * If the frequency is in the CW-only part of the band, it's CW.
    * If the frequency is in the digital mode part of the band, it's DIGU.
-   * If it is an FT8 frequency, or the message names a digital mode, it's DIGU.
+   * If it is an FT8 frequency, or the message reports a digital mode, it's DIGU.
    * LSB is for frequencies below 10 MHz, and USB is for frequencies from 10 MHz and above.
    * @param {string} message - The message content to check for mode.
    * @param {number} frequencyHz - The frequency in Hertz to determine the band.
@@ -115,7 +115,6 @@ class AugmentedSpotCache {
     }
 
     // Checked before the CW segments, since some digital dial frequencies lie inside them.
-    // Elsewhere in a CW segment a digital mode in the message is mostly chat.
     const stated = this.statedModes(message);
     const statesDigital = stated.size === 1 && !['CW', 'SSB', 'RTTY', 'SSTV'].some((mode) => stated.has(mode));
     const onFt8Dial = nearDial(FT8_DIAL_KHZ, frequencyHz);
@@ -163,7 +162,9 @@ class AugmentedSpotCache {
       }
     }
 
-    if (statesDigital) {
+    // Away from the digital frequencies a mode in the message is mostly chat ("not FT8!").
+    // Only trust it alone or in a skimmer report such as "FT8 -12 dB".
+    if (statesDigital && /^\s*\w+(\s+[+-]?\d+\s*dB\b.*)?\s*$/i.test(message)) {
       return "DIGU";
     }
 
@@ -214,9 +215,14 @@ class AugmentedSpotCache {
     if (!slice || !(slice.frequency > 0)) return { band: null, mode: null };
     const frequencyHz = Math.round(slice.frequency * 1e6);
     const radioMode = String(slice.mode || '').toUpperCase();
-    const mode = ['CW', 'RTTY', 'AM', 'FM'].includes(radioMode)
-      ? radioMode
-      : this.wavelogMode('', frequencyHz, radioMode);
+    let mode;
+    if (['CW', 'RTTY', 'AM', 'FM'].includes(radioMode)) {
+      mode = radioMode;
+    } else if (radioMode === 'LSB') {
+      mode = 'SSB'; // Never used for FT8, unlike USB
+    } else {
+      mode = this.wavelogMode('', frequencyHz, radioMode);
+    }
     return { band: freqToBand(frequencyHz), mode };
   }
 

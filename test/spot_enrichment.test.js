@@ -149,6 +149,11 @@ test('uses the right mode for the Wavelog lookup and for the radio', async (t) =
     [24915.5, '', 'FT8', 'DIGU'],
     [24911.5, 'FT8', 'FT8', 'DIGU'],
     [14033, 'FT8 QSO before, tnx', 'FT8', 'CW'],
+    [7150, 'FT8', 'FT8', 'DIGU'],
+    [7150, 'nice sig, not FT8!', 'FT8', 'LSB'],
+    [7185, 'real radio no digi', undefined, 'LSB'],
+    [14195, 'TNX FT8 QSO', 'FT8', 'USB'],
+    [14195, 'FT8 is dead, phone lives', 'FT8', 'USB'],
     [50314.2, '', 'FT8', 'DIGU'],
     [14085, 'RTTY', 'RTTY', 'DIGU'],
     [14080, 'FT4', undefined, 'DIGU'],
@@ -179,6 +184,7 @@ test('the slot of a slice follows its frequency and mode', async (t) => {
     [7.15, 'LSB', '40m', 'SSB'],
     [24.912, 'CW', '12m', 'CW'],
     [14.074, 'DIGU', '20m', 'FT8'],
+    [7.0745, 'LSB', '40m', 'SSB'],
     [14.08, 'DIGU', '20m', null],
     [14.085, 'RTTY', '20m', 'RTTY'],
     [29.6, 'FM', '10m', 'FM'],
@@ -221,6 +227,25 @@ test('a clicked spot carries its own band and mode', async (t) => {
   client.handleSpotTriggered({ index: 100 });
   assert.deepStrictEqual(events, [['SM0ABC', { band: '40m', mode: 'FT8' }]]);
   assert.strictEqual(opened.mock.callCount(), 1);
+
+  client.handleSpotStatus({ index: 200, statusMessage: 'spot 200 callsign=SM0DEF mode=CW' }); // From another program
+  client.handleSpotTriggered({ index: 200 });
+  assert.deepStrictEqual(events[1], ['SM0DEF', { band: null, mode: null }]);
+});
+
+test('the slot status given by Wavelog survives the background image lookup', async () => {
+  // qso_assistant.js needs Electron, so only the function is run
+  const source = fs.readFileSync(path.join(__dirname, '../qso_assistant.js'), 'utf8').replace(/\r\n/g, '\n');
+  const fn = source.match(/^async function performLookup\([\s\S]*?^}/m)[0];
+  const shown = [];
+  const context = {
+    console,
+    updateUI: (data) => shown.push(data.dxcc_confirmed_on_band_mode),
+    ipcRenderer: { invoke: async (channel) => (channel === 'lookup-callsign' ? { dxcc_confirmed_on_band_mode: false } : true) },
+  };
+  await vm.runInNewContext(`${fn}\nperformLookup('SM0ABC', undefined, true);`, context);
+  await vm.runInNewContext(`${fn}\nperformLookup('SM0ABC');`, context);
+  assert.deepStrictEqual(shown, [true, false]);
 });
 
 test('QSY with SSB selects USB on 60m and LSB on the other low bands', async (t) => {

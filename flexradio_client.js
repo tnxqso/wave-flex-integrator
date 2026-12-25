@@ -493,7 +493,9 @@ module.exports = class FlexRadioClient extends EventEmitter {
     if (spotData) {
       this.logger.info(`Spot triggered: callsign=${spotData.callsign}, index=${index}`);
       utils.openLogQSO(spotData.callsign, this.config);
-      this.emit('externalSpotTriggered', spotData.callsign, spotData.slot);
+      // Spots added by other programs have no slot. Report it as unknown, since
+      // the slice may still be on the previous band.
+      this.emit('externalSpotTriggered', spotData.callsign, spotData.slot || { band: null, mode: null });
     } else {
       this.logger.warn(`No spot data found for FlexRadio Spot ID ${index}`);
     }
