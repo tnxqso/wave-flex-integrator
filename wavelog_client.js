@@ -590,6 +590,13 @@ class WavelogClient extends EventEmitter {
         this.logger.warn(`Lookup failed: ${data?.reason || data?.error || 'no reason given'}`);
         return null;
       }
+      // Without a resolved entity (e.g. /MM) Wavelog still answers "not confirmed".
+      // Drop the status so that it is shown as unknown and not as needed.
+      if (!(Number(data.dxcc_id) > 0)) {
+        delete data.dxcc_confirmed;
+        delete data.dxcc_confirmed_on_band;
+        delete data.dxcc_confirmed_on_band_mode;
+      }
       return data;
 
     } catch (error) {
