@@ -1294,9 +1294,9 @@ function attachFlexRadioEventListeners() {
         mainWindow.webContents.send('flex-global-profiles', profiles);
       }
     });
-    flexRadioClient.on('externalSpotTriggered', (callsign) => {
+    flexRadioClient.on('externalSpotTriggered', (callsign, slot) => {
         if (qsoWindow && !qsoWindow.isDestroyed()) {
-             qsoWindow.webContents.send('external-lookup', callsign);
+             qsoWindow.webContents.send('external-lookup', callsign, slot);
              qsoWindow.show(); // Bring window to front if hidden
         }
     });
@@ -1659,15 +1659,18 @@ ipcMain.handle('get-radio-status', () => {
   return flexRadioClient && flexRadioClient.isConnected();
 });
 
-ipcMain.handle('lookup-callsign', async (event, callsign) => {
+// slot is the band and mode of a clicked spot. Without it, the TX slice decides.
+ipcMain.handle('lookup-callsign', async (event, callsign, slot) => {
   logger.info(`Performing lookup for: ${callsign}`);
 
   // Check radio status
   const isRadioConnected = flexRadioClient && flexRadioClient.isConnected();
 
   // 1. Start requests in parallel
-  // Use '20m'/'SSB' as fallback, but ideally grab from Flex if connected
-  const wavelogPromise = wavelogClient.lookupCallsign(callsign, '20m', 'SSB');
+  const { band, mode } = slot || augmentedSpotCache.slotFromSlice(
+    isRadioConnected ? flexRadioClient.activeTXSlices?.[0] : null
+  );
+  const wavelogPromise = wavelogClient.lookupCallsign(callsign, band, mode);
 
   let qrzPromise = Promise.resolve(null);
   if (config.qrz && config.qrz.enabled) {

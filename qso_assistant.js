@@ -116,8 +116,8 @@ ipcRenderer.on('wavelog-lookup', (event, data) => {
 });
 
 // --- 2. Flex Spot Click (Secondary Source) ---
-ipcRenderer.on('external-lookup', async (event, callsign) => {
-    performLookup(callsign);
+ipcRenderer.on('external-lookup', async (event, callsign, slot) => {
+    performLookup(callsign, slot);
 });
 
 // --- Event Listeners ---
@@ -175,12 +175,15 @@ profileImgContainer.addEventListener('click', () => {
 
 /**
  * Performs a FULL lookup via Main Process (Wavelog API/QRZ).
+ * @param {string} callsign
+ * @param {{band: string|null, mode: string|null}} [slot] - Band and mode of a clicked spot.
+ *   Defaults to those of the radio.
  */
-async function performLookup(callsign) {
+async function performLookup(callsign, slot) {
     if (!callsign) return;
 
     try {
-        const result = await ipcRenderer.invoke('lookup-callsign', callsign);
+        const result = await ipcRenderer.invoke('lookup-callsign', callsign, slot);
 
         if (result) {
             result.radio_connected = await ipcRenderer.invoke('get-radio-status'); // Ensure status is fresh
