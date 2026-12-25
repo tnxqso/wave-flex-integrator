@@ -22,6 +22,9 @@ const OTHER_DIGITAL_DIAL_KHZ = [
   21091, 21140, 24911, 24919, 28091, 28180, 50318, 50323,
 ];
 
+const nearDial = (dials, frequencyHz) =>
+  dials.some((dial) => frequencyHz >= dial * 1000 && frequencyHz <= (dial + 3) * 1000);
+
 /**
  * AugmentedSpotCache class responsible for managing augmented spots.
  * It handles band determination, Wavelog enrichment, and cache size management.
@@ -76,11 +79,24 @@ class AugmentedSpotCache {
   }
 
   /**
+   * Finds the modes named in a spot comment, with USB and LSB counted as SSB.
+   * AM and FM are left out: in comments they are mostly words ("Good AM", "73 FM").
+   * @param {string} message - The spot comment.
+   * @returns {Set<string>} - The distinct modes.
+   */
+  statedModes(message) {
+    const words = String(message || '').toUpperCase()
+      .match(/\b(CW|FT8|RTTY|SSB|USB|LSB|FT4|JS8|JT65|JT9|[BQ]?PSK\d*|MSK144|Q65|SSTV|DIGI)\b/g) || [];
+    return new Set(words.map((word) => (['USB', 'LSB'].includes(word) ? 'SSB' : word)));
+  }
+
+  /**
    * Predicts or guesses the mode of operation based on the message content and frequency.
    * CW is the default mode. Other modes are USB, LSB, AM, FM, and DIGU.
    * If "CW" is in the message, it's CW.
    * If the frequency is in the CW-only part of the band, it's CW.
    * If the frequency is in the digital mode part of the band, it's DIGU.
+   * If it is an FT8 frequency, or the message reports a digital mode, it's DIGU.
    * LSB is for frequencies below 10 MHz, and USB is for frequencies from 10 MHz and above.
    * @param {string} message - The message content to check for mode.
    * @param {number} frequencyHz - The frequency in Hertz to determine the band.
@@ -96,6 +112,15 @@ class AugmentedSpotCache {
     if (typeof frequencyHz !== 'number' || isNaN(frequencyHz)) {
       this.logger.error(`Invalid frequency: ${frequencyHz}`);
       return 'Unknown';
+    }
+
+    // Checked before the CW segments, since some digital dial frequencies lie inside them.
+    const stated = this.statedModes(message);
+    const statesDigital = stated.size === 1 && !['CW', 'SSB', 'RTTY', 'SSTV'].some((mode) => stated.has(mode));
+    const onFt8Dial = nearDial(FT8_DIAL_KHZ, frequencyHz);
+    if ((onFt8Dial && stated.size === 0) ||
+        (statesDigital && (onFt8Dial || nearDial(OTHER_DIGITAL_DIAL_KHZ, frequencyHz)))) {
+      return "DIGU";
     }
 
     // CW-only segments from the Swedish band plan (in Hz)
@@ -137,6 +162,12 @@ class AugmentedSpotCache {
       }
     }
 
+    // Away from the digital frequencies a mode in the message is mostly chat ("not FT8!").
+    // Only trust it alone or in a skimmer report such as "FT8 -12 dB".
+    if (statesDigital && /^\s*\w+(\s+[+-]?\d+\s*dB\b.*)?\s*$/i.test(message)) {
+      return "DIGU";
+    }
+
     // 60m uses USB by convention, unlike the other bands below 10 MHz
     if (freqToBand(frequencyHz) === '60m') {
       return "USB";
@@ -160,23 +191,39 @@ class AugmentedSpotCache {
    * @returns {string|null} - The ADIF mode, or null if it cannot be determined.
    */
   wavelogMode(message, frequencyHz, radioMode) {
-    // AM and FM are left out: in comments they are mostly words ("Good AM", "73 FM")
-    const words = String(message || '').toUpperCase()
-      .match(/\b(CW|FT8|RTTY|SSB|USB|LSB|FT4|JS8|JT65|JT9|[BQ]?PSK\d*|MSK144|Q65|SSTV|DIGI)\b/g) || [];
-    const stated = new Set(words.map((word) => (['USB', 'LSB'].includes(word) ? 'SSB' : word)));
+    const stated = this.statedModes(message);
     if (stated.has('CW') && radioMode === 'CW') return 'CW';
     if (stated.size > 0) {
       const [mode] = stated;
       // Several modes contradict each other, and the rest are logged under differing names
       return stated.size === 1 && ['CW', 'FT8', 'RTTY', 'SSB'].includes(mode) ? mode : null;
     }
-    const khz = frequencyHz / 1000;
-    const near = (dials) => dials.some((dial) => khz >= dial && khz <= dial + 3);
-    if (near(OTHER_DIGITAL_DIAL_KHZ)) return null;
-    if (near(FT8_DIAL_KHZ)) return 'FT8';
+    if (nearDial(OTHER_DIGITAL_DIAL_KHZ, frequencyHz)) return null;
+    if (nearDial(FT8_DIAL_KHZ, frequencyHz)) return 'FT8';
     if (radioMode === 'CW') return 'CW';
     if (radioMode === 'USB' || radioMode === 'LSB') return 'SSB';
     return null;
+  }
+
+  /**
+   * Determines the band and Wavelog mode a slice is set to. Unlike a spot, the
+   * slice has a known mode, so only voice and digital settings are ambiguous.
+   * @param {object} slice - The slice, with frequency in MHz.
+   * @returns {{band: string|null, mode: string|null}} - Null where unknown.
+   */
+  slotFromSlice(slice) {
+    if (!slice || !(slice.frequency > 0)) return { band: null, mode: null };
+    const frequencyHz = Math.round(slice.frequency * 1e6);
+    const radioMode = String(slice.mode || '').toUpperCase();
+    let mode;
+    if (['CW', 'RTTY', 'AM', 'FM'].includes(radioMode)) {
+      mode = radioMode;
+    } else if (radioMode === 'LSB') {
+      mode = 'SSB'; // Never used for FT8, unlike USB
+    } else {
+      mode = this.wavelogMode('', frequencyHz, radioMode);
+    }
+    return { band: freqToBand(frequencyHz), mode };
   }
 
   /**
@@ -398,6 +445,7 @@ class AugmentedSpotCache {
       // Enrich the spotted callsign using the Spot ID
       // The cache key uses the looked up mode: FT8 and SSB spots can share a radio mode
       const lookupMode = this.wavelogMode(spot.message, spot.frequency * 1000, spot.mode);
+      spot.wavelog_mode = lookupMode;
       const cacheKey = `${spot.spotted}-${spot.band}-${lookupMode}`;
       spot.wavelog_augmented_data = await this.wavelogEnrichSpot(cacheKey, spot.spotted, spot.band, lookupMode);
 

@@ -538,10 +538,10 @@ class WavelogClient extends EventEmitter {
   /**
    * Look up callsign via Wavelog Private Lookup API.
    * @param {string} callsign - The callsign to lookup
-   * @param {string} band - The band (e.g. '20m')
-   * @param {string} mode - The mode (e.g. 'SSB')
+   * @param {string|null} band - The band (e.g. '20m'), if known
+   * @param {string|null} mode - The mode as logged in Wavelog (e.g. 'SSB'), if known
    */
-  async lookupCallsign(callsign, band = '20m', mode = 'SSB') {
+  async lookupCallsign(callsign, band = null, mode = null) {
     try {
       this._checkBreaker();
       const baseURL = this.config.wavelogAPI.URL.replace(/\/$/, '');
@@ -550,9 +550,9 @@ class WavelogClient extends EventEmitter {
       const payload = {
         key: this.config.wavelogAPI.apiKey,
         callsign: callsign,
-        band: band, 
-        mode: mode
       };
+      if (band) payload.band = band;
+      if (mode) payload.mode = mode;
 
       this.logger.debug(`Looking up callsign: ${callsign}`);
 
@@ -597,6 +597,9 @@ class WavelogClient extends EventEmitter {
         delete data.dxcc_confirmed_on_band;
         delete data.dxcc_confirmed_on_band_mode;
       }
+      // Without a band or mode to look up, "not confirmed" says nothing either
+      if (!band) delete data.dxcc_confirmed_on_band;
+      if (!band || !mode) delete data.dxcc_confirmed_on_band_mode;
       return data;
 
     } catch (error) {

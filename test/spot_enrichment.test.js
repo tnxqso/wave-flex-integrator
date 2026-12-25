@@ -11,6 +11,7 @@ const FlexRadioClient = require('../flexradio_client');
 const WavelogClient = require('../wavelog_client');
 const DXClusterClient = require('../dx_cluster_client');
 const QRZClient = require('../qrz_client');
+const utils = require('../utils');
 const defaultConfig = require('../defaultConfig');
 
 const API_KEY = 'test-key-that-must-not-be-logged';
@@ -120,7 +121,7 @@ test('DXCC on band is unknown outside the known bands', async (t) => {
 
 test('60m spots are looked up as 60m and default to USB', async (t) => {
   const { cache, requests } = await setup(t, { body: workedReply });
-  const spot = await cache.processSpot(makeSpot({ frequency: 5357, message: '' }));
+  const spot = await cache.processSpot(makeSpot({ frequency: 5371.5, message: '' }));
   assert.strictEqual(spot.band, '60m');
   assert.strictEqual(spot.mode, 'USB');
   assert.strictEqual(requests[0].body.band, '60m');
@@ -133,16 +134,27 @@ test('60m covers the channels from 5250 kHz', async (t) => {
   }
 });
 
-test('looks up the mode as Wavelog logs it, without changing the radio mode', async (t) => {
+test('uses the right mode for the Wavelog lookup and for the radio', async (t) => {
   const { cache, requests } = await setup(t, { body: workedReply });
   // frequency, comment, mode sent to Wavelog, mode sent to the radio
   const cases = [
     [14025, '', 'CW', 'CW'],
     [14250, '', 'SSB', 'USB'],
     [7150, 'tnx qso', 'SSB', 'LSB'],
-    [7150, 'FT8 -10 dB', 'FT8', 'LSB'],
-    [7074, '', 'FT8', 'LSB'],
-    [50314.2, '', 'FT8', 'USB'],
+    [7150, 'FT8 -10 dB', 'FT8', 'DIGU'],
+    [7074, '', 'FT8', 'DIGU'],
+    [7074, 'SSB', 'SSB', 'LSB'],
+    [7074, 'CW', 'CW', 'CW'],
+    [5357, '', 'FT8', 'DIGU'],
+    [24915.5, '', 'FT8', 'DIGU'],
+    [24911.5, 'FT8', 'FT8', 'DIGU'],
+    [14033, 'FT8 QSO before, tnx', 'FT8', 'CW'],
+    [7150, 'FT8', 'FT8', 'DIGU'],
+    [7150, 'nice sig, not FT8!', 'FT8', 'LSB'],
+    [7185, 'real radio no digi', undefined, 'LSB'],
+    [14195, 'TNX FT8 QSO', 'FT8', 'USB'],
+    [14195, 'FT8 is dead, phone lives', 'FT8', 'USB'],
+    [50314.2, '', 'FT8', 'DIGU'],
     [14085, 'RTTY', 'RTTY', 'DIGU'],
     [14080, 'FT4', undefined, 'DIGU'],
     [14095, '', undefined, 'DIGU'],
@@ -156,13 +168,96 @@ test('looks up the mode as Wavelog logs it, without changing the radio mode', as
     [21141, '', undefined, 'USB'],
     [14230, 'SSTV', undefined, 'USB'],
     [14020, 'CW 23 dB 25 WPM CQ', 'CW', 'CW'],
-    [3573.8, 'FT8 -12 dB', 'FT8', 'LSB'],
+    [3573.8, 'FT8 -12 dB', 'FT8', 'DIGU'],
   ];
   for (const [i, [frequency, message, wavelogMode, radioMode]] of cases.entries()) {
     const spot = await cache.processSpot(makeSpot({ spotted: `SM${i}ABC`, frequency, message }));
     assert.strictEqual(requests[i].body.mode, wavelogMode, `${frequency} ${message}`);
     assert.strictEqual(spot.mode, radioMode, `${frequency} ${message}`);
     assert.strictEqual(spot.wavelog_augmented_data.dxcc_confirmed_on_band_mode, wavelogMode ? false : null);
+  }
+});
+
+test('the slot of a slice follows its frequency and mode', async (t) => {
+  const { cache } = await setup(t, { body: workedReply });
+  const cases = [
+    [7.15, 'LSB', '40m', 'SSB'],
+    [24.912, 'CW', '12m', 'CW'],
+    [14.074, 'DIGU', '20m', 'FT8'],
+    [7.0745, 'LSB', '40m', 'SSB'],
+    [14.08, 'DIGU', '20m', null],
+    [14.085, 'RTTY', '20m', 'RTTY'],
+    [29.6, 'FM', '10m', 'FM'],
+    [144.3, 'USB', null, 'SSB'],
+  ];
+  for (const [frequency, mode, band, wavelogMode] of cases) {
+    assert.deepStrictEqual(cache.slotFromSlice({ frequency, mode }), { band, mode: wavelogMode }, `${frequency} ${mode}`);
+  }
+  assert.deepStrictEqual(cache.slotFromSlice(null), { band: null, mode: null });
+  assert.deepStrictEqual(cache.slotFromSlice({ frequency: 0, mode: 'USB' }), { band: null, mode: null });
+});
+
+test('a callsign lookup gives slot status only when band and mode are known', async (t) => {
+  const { config, logger, requests } = await setup(t, { body: workedReply });
+  const client = new WavelogClient(config, logger, null);
+  const known = await client.lookupCallsign('SM0ABC', '40m', 'CW');
+  assert.strictEqual(requests[0].body.band, '40m');
+  assert.strictEqual(requests[0].body.mode, 'CW');
+  assert.strictEqual(known.dxcc_confirmed_on_band_mode, false);
+
+  const unknown = await client.lookupCallsign('SM0ABC', '40m', null);
+  assert.ok(!('mode' in requests[1].body));
+  assert.strictEqual(unknown.dxcc_confirmed_on_band_mode, undefined);
+  assert.strictEqual(unknown.dxcc_confirmed, true);
+});
+
+test('a clicked spot carries its own band and mode', async (t) => {
+  const { cache, config, logger } = await setup(t, { body: workedReply });
+  const opened = t.mock.method(utils, 'openLogQSO', () => {}); // Would open a browser
+  const client = new FlexRadioClient(config, logger, 'SM0XYZ');
+  t.after(() => clearInterval(client.cleanupTimer));
+  client.connected = true;
+  client.spotsReady = true;
+  client.queueCommand = (command, callback) => callback('0|100');
+  client.sendSpot(await cache.processSpot(makeSpot({ frequency: 7074, message: '' })));
+  client.handleSpotStatus({ index: 100, statusMessage: 'spot 100 callsign=SM0ABC mode=DIGU' });
+
+  const events = [];
+  client.on('externalSpotTriggered', (...args) => events.push(args));
+  client.handleSpotTriggered({ index: 100 });
+  assert.deepStrictEqual(events, [['SM0ABC', { band: '40m', mode: 'FT8' }]]);
+  assert.strictEqual(opened.mock.callCount(), 1);
+
+  client.handleSpotStatus({ index: 200, statusMessage: 'spot 200 callsign=SM0DEF mode=CW' }); // From another program
+  client.handleSpotTriggered({ index: 200 });
+  assert.deepStrictEqual(events[1], ['SM0DEF', { band: null, mode: null }]);
+});
+
+test('the slot status given by Wavelog survives the background image lookup', async () => {
+  // qso_assistant.js needs Electron, so only the function is run
+  const source = fs.readFileSync(path.join(__dirname, '../qso_assistant.js'), 'utf8').replace(/\r\n/g, '\n');
+  const fn = source.match(/^async function performLookup\([\s\S]*?^}/m)[0];
+  const shown = [];
+  const context = {
+    console,
+    updateUI: (data) => shown.push(data.dxcc_confirmed_on_band_mode),
+    ipcRenderer: { invoke: async (channel) => (channel === 'lookup-callsign' ? { dxcc_confirmed_on_band_mode: false } : true) },
+  };
+  await vm.runInNewContext(`${fn}\nperformLookup('SM0ABC', undefined, true);`, context);
+  await vm.runInNewContext(`${fn}\nperformLookup('SM0ABC');`, context);
+  assert.deepStrictEqual(shown, [true, false]);
+});
+
+test('QSY with SSB selects USB on 60m and LSB on the other low bands', async (t) => {
+  const { config, logger } = await setup(t, { body: workedReply });
+  const client = new FlexRadioClient(config, logger, 'SM0XYZ');
+  t.after(() => { clearInterval(client.cleanupTimer); clearTimeout(client.qsyTimer); });
+  client.isConnected = () => true;
+  client.queueCommand = () => {};
+  client.activeTXSlices = [{ index: 0, frequency: 14.2, mode: 'CW' }];
+  for (const [hz, mode] of [[5357000, 'USB'], [7150000, 'LSB'], [14250000, 'USB']]) {
+    client.setSliceFrequency(hz, 'SSB');
+    assert.strictEqual(client.pendingQsy.mode, mode, `${hz} Hz`);
   }
 });
 

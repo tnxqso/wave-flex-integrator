@@ -111,13 +111,13 @@ ipcRenderer.on('wavelog-lookup', (event, data) => {
     // Only if user has enabled "Show Media" AND we are missing the image
     if (appConfig.application?.showQsoMedia && !mappedData.image && mappedData.callsign) {
         console.log("Media enabled but missing in WebSocket. Triggering background lookup...");
-        performLookup(mappedData.callsign);
+        performLookup(mappedData.callsign, undefined, mappedData.dxcc_confirmed_on_band_mode);
     }
 });
 
 // --- 2. Flex Spot Click (Secondary Source) ---
-ipcRenderer.on('external-lookup', async (event, callsign) => {
-    performLookup(callsign);
+ipcRenderer.on('external-lookup', async (event, callsign, slot) => {
+    performLookup(callsign, slot);
 });
 
 // --- Event Listeners ---
@@ -175,14 +175,19 @@ profileImgContainer.addEventListener('click', () => {
 
 /**
  * Performs a FULL lookup via Main Process (Wavelog API/QRZ).
+ * @param {string} callsign
+ * @param {{band: string|null, mode: string|null}} [slot] - Band and mode of a clicked spot.
+ *   Defaults to those of the radio.
+ * @param {boolean} [slotConfirmed] - Slot status already given by Wavelog. Takes precedence.
  */
-async function performLookup(callsign) {
+async function performLookup(callsign, slot, slotConfirmed) {
     if (!callsign) return;
 
     try {
-        const result = await ipcRenderer.invoke('lookup-callsign', callsign);
+        const result = await ipcRenderer.invoke('lookup-callsign', callsign, slot);
 
         if (result) {
+            if (slotConfirmed !== undefined) result.dxcc_confirmed_on_band_mode = slotConfirmed;
             result.radio_connected = await ipcRenderer.invoke('get-radio-status'); // Ensure status is fresh
             updateUI(result);
         } else {

@@ -493,7 +493,9 @@ module.exports = class FlexRadioClient extends EventEmitter {
     if (spotData) {
       this.logger.info(`Spot triggered: callsign=${spotData.callsign}, index=${index}`);
       utils.openLogQSO(spotData.callsign, this.config);
-      this.emit('externalSpotTriggered', spotData.callsign);
+      // Spots added by other programs have no slot. Report it as unknown, since
+      // the slice may still be on the previous band.
+      this.emit('externalSpotTriggered', spotData.callsign, spotData.slot || { band: null, mode: null });
     } else {
       this.logger.warn(`No spot data found for FlexRadio Spot ID ${index}`);
     }
@@ -879,6 +881,11 @@ module.exports = class FlexRadioClient extends EventEmitter {
             const spot = new Spot(flexRadioSpotID);
             spot.spotID = processedSpot.id;
             spot.callsign = processedSpot.spotted;
+            // For the lookup when the spot is clicked: the slice is still being tuned then
+            spot.slot = {
+              band: processedSpot.band === 'Unknown' ? null : processedSpot.band,
+              mode: processedSpot.wavelog_mode,
+            };
             spot.expirationTime = Date.now() + lifetimeSeconds * 1000;
 
             this.flexSpotsByID.set(flexRadioSpotID, spot);
@@ -984,7 +991,8 @@ module.exports = class FlexRadioClient extends EventEmitter {
       } else if (['FT8', 'RTTY', 'DATA', 'DIG'].includes(inputMode)) {
           flexMode = 'DIGU';
       } else if (inputMode === 'SSB') {
-          flexMode = (freqHz < 10000000) ? 'LSB' : 'USB';
+          // 60m uses USB by convention, unlike the other bands below 10 MHz
+          flexMode = (freqHz < 10000000 && utils.freqToBand(freqHz) !== '60m') ? 'LSB' : 'USB';
       }
     }
 
