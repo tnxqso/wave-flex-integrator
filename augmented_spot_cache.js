@@ -15,6 +15,13 @@ const FAILED_LOOKUP_TTL_MS = 60 * 1000;
 // Usual FT8 dial frequencies in kHz. Signals are spotted up to 3 kHz above them.
 const FT8_DIAL_KHZ = [1840, 3573, 5357, 7074, 10136, 14074, 18100, 21074, 24915, 28074, 50313];
 
+// Dial frequencies in kHz used for FT4, JS8 and FT8 DXpeditions. The mode there
+// is digital but not certain, so it must not be taken for SSB or CW.
+const OTHER_DIGITAL_DIAL_KHZ = [
+  1845, 3567, 3575, 3578, 7047.5, 7056, 7078, 10131, 10140, 14080, 14090, 18095, 18104,
+  21091, 21140, 24911, 24919, 28091, 28180, 50318, 50323,
+];
+
 /**
  * AugmentedSpotCache class responsible for managing augmented spots.
  * It handles band determination, Wavelog enrichment, and cache size management.
@@ -153,15 +160,20 @@ class AugmentedSpotCache {
    * @returns {string|null} - The ADIF mode, or null if it cannot be determined.
    */
   wavelogMode(message, frequencyHz, radioMode) {
-    const stated = String(message || '').toUpperCase().match(/\b(CW|FT8|RTTY|SSB|USB|LSB|FT4|JS8|JT65|JT9|PSK\d*|DIGI|FM|AM)\b/);
-    if (stated) {
-      const mode = stated[1];
-      if (['CW', 'FT8', 'RTTY'].includes(mode)) return mode;
-      // The rest are logged under differing names or are too rare to rely on
-      return ['SSB', 'USB', 'LSB'].includes(mode) ? 'SSB' : null;
+    // AM and FM are left out: in comments they are mostly words ("Good AM", "73 FM")
+    const words = String(message || '').toUpperCase()
+      .match(/\b(CW|FT8|RTTY|SSB|USB|LSB|FT4|JS8|JT65|JT9|[BQ]?PSK\d*|MSK144|Q65|SSTV|DIGI)\b/g) || [];
+    const stated = new Set(words.map((word) => (['USB', 'LSB'].includes(word) ? 'SSB' : word)));
+    if (stated.has('CW') && radioMode === 'CW') return 'CW';
+    if (stated.size > 0) {
+      const [mode] = stated;
+      // Several modes contradict each other, and the rest are logged under differing names
+      return stated.size === 1 && ['CW', 'FT8', 'RTTY', 'SSB'].includes(mode) ? mode : null;
     }
     const khz = frequencyHz / 1000;
-    if (FT8_DIAL_KHZ.some((dial) => khz >= dial && khz <= dial + 3)) return 'FT8';
+    const near = (dials) => dials.some((dial) => khz >= dial && khz <= dial + 3);
+    if (near(OTHER_DIGITAL_DIAL_KHZ)) return null;
+    if (near(FT8_DIAL_KHZ)) return 'FT8';
     if (radioMode === 'CW') return 'CW';
     if (radioMode === 'USB' || radioMode === 'LSB') return 'SSB';
     return null;

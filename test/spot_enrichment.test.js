@@ -146,6 +146,17 @@ test('looks up the mode as Wavelog logs it, without changing the radio mode', as
     [14085, 'RTTY', 'RTTY', 'DIGU'],
     [14080, 'FT4', undefined, 'DIGU'],
     [14095, '', undefined, 'DIGU'],
+    [14027, 'tnx FT8 now CW', 'CW', 'CW'],
+    [14033, 'Good AM, 73 FM F5ABC', 'CW', 'CW'],
+    [14205, 'Good AM from NA', 'SSB', 'USB'],
+    [14205, 'FT8 or SSB', undefined, 'USB'],
+    [7056.5, '', undefined, 'LSB'],
+    [3567.5, '', undefined, 'CW'],
+    [7040, 'BPSK31', undefined, 'CW'],
+    [21141, '', undefined, 'USB'],
+    [14230, 'SSTV', undefined, 'USB'],
+    [14020, 'CW 23 dB 25 WPM CQ', 'CW', 'CW'],
+    [3573.8, 'FT8 -12 dB', 'FT8', 'LSB'],
   ];
   for (const [i, [frequency, message, wavelogMode, radioMode]] of cases.entries()) {
     const spot = await cache.processSpot(makeSpot({ spotted: `SM${i}ABC`, frequency, message }));
