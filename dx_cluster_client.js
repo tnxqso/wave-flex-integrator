@@ -386,17 +386,18 @@ class DXClusterClient extends events.EventEmitter {
       return sessionAlive();
     }
 
-    for (const command of commands) {
+    for (const [index, command] of commands.entries()) {
       if (!sessionAlive()) {
         this.logger.warn('DX Cluster connection lost while sending commands after login.');
         return false;
       }
       try {
-        this.logger.info(`Sending DX Cluster command: ${command}`);
+        // Never log the command itself: it may be a cluster password
+        this.logger.info(`Sending DX Cluster command ${index + 1} of ${commands.length}`);
         this.write(command);
         await sleep(500); 
       } catch (err) {
-        this.logger.error(`Error sending DX Cluster command "${command}": ${err.message}`);
+        this.logger.error(`Error sending DX Cluster command ${index + 1} of ${commands.length}: ${err.message}`);
       }
     }
     return sessionAlive();

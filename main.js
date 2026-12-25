@@ -154,7 +154,7 @@ logger = winston.createLogger({
 });
 
 function redactSensitiveInfo() {
-  const sensitiveKeys = ['apiKey', 'password', 'token']; // Add other sensitive keys as needed
+  const sensitiveKeys = ['apiKey', 'password', 'token', 'commandsAfterLogin']; // Add other sensitive keys as needed
 
   function redact(obj) {
     for (let key in obj) {
