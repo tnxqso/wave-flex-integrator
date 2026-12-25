@@ -9,6 +9,7 @@ const vm = require('vm');
 const AugmentedSpotCache = require('../augmented_spot_cache');
 const FlexRadioClient = require('../flexradio_client');
 const WavelogClient = require('../wavelog_client');
+const DXClusterClient = require('../dx_cluster_client');
 const QRZClient = require('../qrz_client');
 const defaultConfig = require('../defaultConfig');
 
@@ -125,6 +126,42 @@ test('60m spots are looked up as 60m and default to USB', async (t) => {
   assert.strictEqual(requests[0].body.band, '60m');
 });
 
+test('60m covers the channels from 5250 kHz', async (t) => {
+  const { cache } = await setup(t, { body: workedReply });
+  for (const [khz, band] of [[5249, 'Unknown'], [5258.5, '60m'], [5320, '60m'], [5406.5, '60m']]) {
+    assert.strictEqual(cache.qrgToBand(khz * 1000), band, `${khz} kHz`);
+  }
+});
+
+test('looks up the mode as Wavelog logs it, without changing the radio mode', async (t) => {
+  const { cache, requests } = await setup(t, { body: workedReply });
+  // frequency, comment, mode sent to Wavelog, mode sent to the radio
+  const cases = [
+    [14025, '', 'CW', 'CW'],
+    [14250, '', 'SSB', 'USB'],
+    [7150, 'tnx qso', 'SSB', 'LSB'],
+    [7150, 'FT8 -10 dB', 'FT8', 'LSB'],
+    [7074, '', 'FT8', 'LSB'],
+    [50314.2, '', 'FT8', 'USB'],
+    [14085, 'RTTY', 'RTTY', 'DIGU'],
+    [14080, 'FT4', undefined, 'DIGU'],
+    [14095, '', undefined, 'DIGU'],
+  ];
+  for (const [i, [frequency, message, wavelogMode, radioMode]] of cases.entries()) {
+    const spot = await cache.processSpot(makeSpot({ spotted: `SM${i}ABC`, frequency, message }));
+    assert.strictEqual(requests[i].body.mode, wavelogMode, `${frequency} ${message}`);
+    assert.strictEqual(spot.mode, radioMode, `${frequency} ${message}`);
+    assert.strictEqual(spot.wavelog_augmented_data.dxcc_confirmed_on_band_mode, wavelogMode ? false : null);
+  }
+});
+
+test('FT8 and SSB spots of the same call and band are looked up separately', async (t) => {
+  const { cache, requests } = await setup(t, { body: workedReply });
+  await cache.processSpot(makeSpot({ frequency: 7074, message: '' }));
+  await cache.processSpot(makeSpot({ frequency: 7150, message: '' }));
+  assert.deepStrictEqual(requests.map((r) => r.body.mode), ['FT8', 'SSB']);
+});
+
 test('a logged QSO invalidates that callsign only', async (t) => {
   const { cache, requests } = await setup(t, { body: workedReply });
   await cache.processSpot(makeSpot());
@@ -189,6 +226,52 @@ test('the API key is not logged when a QSO is uploaded', async (t) => {
 test('a callsign lookup that fails with HTTP 200 returns null', async (t) => {
   const { config, logger } = await setup(t, { body: { status: 'failed', reason: 'no station_profiles' } });
   assert.strictEqual(await new WavelogClient(config, logger, null).lookupCallsign('SM0ABC'), null);
+});
+
+test('a callsign lookup keeps DXCC status only for a resolved entity', async (t) => {
+  let dxccId = 0;
+  const { config, logger } = await setup(t, () => ({ body: { ...workedReply, dxcc_id: dxccId, dxcc_confirmed: false } }));
+  const client = new WavelogClient(config, logger, null);
+  const unresolved = await client.lookupCallsign('SM0ABC/MM');
+  assert.strictEqual(unresolved.dxcc_confirmed, undefined);
+  assert.strictEqual(unresolved.dxcc_confirmed_on_band_mode, undefined);
+  assert.strictEqual(unresolved.callsign, 'SM0ABC');
+  dxccId = '284';
+  assert.strictEqual((await client.lookupCallsign('SM0ABC')).dxcc_confirmed, false);
+});
+
+test('cluster commands are sent but not logged', async () => {
+  const logger = quietLogger();
+  const client = new DXClusterClient(
+    { dxCluster: { ...defaultConfig.dxCluster, commandsAfterLogin: ['cluster-secret', 'fail-secret'] } },
+    logger
+  );
+  const sent = [];
+  client.socket = {};
+  client.status.logged_in = true;
+  client.write = (command) => {
+    if (command === 'fail-secret') throw new Error('write failed');
+    sent.push(command);
+  };
+  await client.sendCommandsAfterLogin();
+  assert.deepStrictEqual(sent, ['cluster-secret']);
+  assert.ok(logger.lines.some((l) => l.level === 'error'));
+  assert.ok(!logger.lines.some((l) => l.msg.includes('secret')));
+});
+
+test('secrets are redacted from the logged configuration', () => {
+  // main.js needs Electron, so only the function is run
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8').replace(/\r\n/g, '\n');
+  const fn = source.match(/^function redactSensitiveInfo\([\s\S]*?^}/m)[0];
+  const config = {
+    dxCluster: { host: 'cluster.example', commandsAfterLogin: ['cluster-secret'] },
+    wavelogAPI: { apiKey: 'api-secret' },
+    qrz: { password: 'qrz-secret' },
+  };
+  const safe = vm.runInNewContext(`${fn}\nJSON.stringify(redactSensitiveInfo());`, { config });
+  assert.ok(!safe.includes('secret'));
+  assert.ok(safe.includes('cluster.example'));
+  assert.deepStrictEqual(config.dxCluster.commandsAfterLogin, ['cluster-secret']); // The live config is untouched
 });
 
 test('QRZ credentials are not logged on network errors', async (t) => {

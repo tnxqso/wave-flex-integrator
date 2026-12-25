@@ -12,6 +12,9 @@ const CACHE_TTL_MS = 30 * 60 * 1000;
 // does not cost a request and an error line for every repeated spot.
 const FAILED_LOOKUP_TTL_MS = 60 * 1000;
 
+// Usual FT8 dial frequencies in kHz. Signals are spotted up to 3 kHz above them.
+const FT8_DIAL_KHZ = [1840, 3573, 5357, 7074, 10136, 14074, 18100, 21074, 24915, 28074, 50313];
+
 /**
  * AugmentedSpotCache class responsible for managing augmented spots.
  * It handles band determination, Wavelog enrichment, and cache size management.
@@ -141,6 +144,30 @@ class AugmentedSpotCache {
   }
 
   /**
+   * Determines the mode to look up in Wavelog, which compares it literally with
+   * the logged ADIF mode. The mode from guessMode is meant for the radio and
+   * would never match a logged SSB or FT8 QSO.
+   * @param {string} message - The spot comment.
+   * @param {number} frequencyHz - The frequency in Hertz.
+   * @param {string} radioMode - The mode from guessMode.
+   * @returns {string|null} - The ADIF mode, or null if it cannot be determined.
+   */
+  wavelogMode(message, frequencyHz, radioMode) {
+    const stated = String(message || '').toUpperCase().match(/\b(CW|FT8|RTTY|SSB|USB|LSB|FT4|JS8|JT65|JT9|PSK\d*|DIGI|FM|AM)\b/);
+    if (stated) {
+      const mode = stated[1];
+      if (['CW', 'FT8', 'RTTY'].includes(mode)) return mode;
+      // The rest are logged under differing names or are too rare to rely on
+      return ['SSB', 'USB', 'LSB'].includes(mode) ? 'SSB' : null;
+    }
+    const khz = frequencyHz / 1000;
+    if (FT8_DIAL_KHZ.some((dial) => khz >= dial && khz <= dial + 3)) return 'FT8';
+    if (radioMode === 'CW') return 'CW';
+    if (radioMode === 'USB' || radioMode === 'LSB') return 'SSB';
+    return null;
+  }
+
+  /**
    * Capitalizes the first letter of a string.
    * @param {string} str - The string to capitalize.
    * @returns {string} - The capitalized string.
@@ -154,6 +181,8 @@ class AugmentedSpotCache {
    * Enriches the spotted callsign with additional data from Wavelog.
    * @param {string} spotId - The unique Spot ID to use as the cache key.
    * @param {string} call - The callsign to enrich.
+   * @param {string} band - The band to look up.
+   * @param {string|null} mode - The mode from wavelogMode, null if unknown.
    * @returns {Promise<object|null>} - The enriched spot data or null if the lookup fails.
    */
   async wavelogEnrichSpot(spotId, call, band, mode) {
@@ -185,8 +214,8 @@ class AugmentedSpotCache {
         key: this.config.wavelogAPI.apiKey,
         callsign: cleanedCallsign,
         band: band,
-        mode: mode,
       };
+      if (mode) payload.mode = mode;
 
       // Wavelog treats an empty list as "no stations" and fails the lookup.
       // Leaving the field out makes it use all stations of the user.
@@ -290,7 +319,7 @@ class AugmentedSpotCache {
         cont: result.cont || '',                                                  // The continent (optional)
         dxcc_confirmed: dxccStatus(result.dxcc_confirmed, dxccKnown),             // DXCC confirmed status (boolean, null if unknown)
         dxcc_confirmed_on_band: dxccStatus(result.dxcc_confirmed_on_band, bandKnown), // DXCC confirmed on band (boolean, null if unknown)
-        dxcc_confirmed_on_band_mode: dxccStatus(result.dxcc_confirmed_on_band_mode, bandKnown), // DXCC confirmed on band and mode (boolean, null if unknown)
+        dxcc_confirmed_on_band_mode: dxccStatus(result.dxcc_confirmed_on_band_mode, bandKnown && Boolean(mode)), // DXCC confirmed on band and mode (boolean, null if unknown)
         dxcc_cqz: result.dxcc_cqz || '',                                          // CQ zone for the DXCC entity
         dxcc_id: result.dxcc_id || '',                                            // DXCC ID (empty string if not provided)
         entity: result.dxcc ? this.toUcWord(result.dxcc) : '',                    // DXCC entity (uppercase first letter)
@@ -355,7 +384,10 @@ class AugmentedSpotCache {
       spot.id = spotId;
 
       // Enrich the spotted callsign using the Spot ID
-      spot.wavelog_augmented_data = await this.wavelogEnrichSpot(spotId, spot.spotted, spot.band, spot.mode);
+      // The cache key uses the looked up mode: FT8 and SSB spots can share a radio mode
+      const lookupMode = this.wavelogMode(spot.message, spot.frequency * 1000, spot.mode);
+      const cacheKey = `${spot.spotted}-${spot.band}-${lookupMode}`;
+      spot.wavelog_augmented_data = await this.wavelogEnrichSpot(cacheKey, spot.spotted, spot.band, lookupMode);
 
       // Clean the spotter's callsign without enrichment
       spot.dxcc_spotter = cleanCallsign(spot.spotter);
