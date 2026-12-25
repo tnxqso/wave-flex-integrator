@@ -317,7 +317,7 @@ function updateUI(data) {
     document.getElementById('rotBearSP').innerText = data.bearing ? `${data.bearing}°` : '';
     document.getElementById('rotBearLP').innerText = data.bearing_lp ? `${data.bearing_lp}°` : '';
 
-    // Missing when the Wavelog lookup failed and only QRZ answered
+    // Missing in lookups pushed by Wavelog, and when only QRZ answered
     if (data.dxcc_confirmed !== undefined) {
         statusDxcc.style.display = 'flex';
         updateBadge(statusDxcc, data.dxcc_confirmed, "DXCC CNF", "NEW DXCC");
