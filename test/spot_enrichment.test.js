@@ -9,6 +9,7 @@ const vm = require('vm');
 const AugmentedSpotCache = require('../augmented_spot_cache');
 const FlexRadioClient = require('../flexradio_client');
 const WavelogClient = require('../wavelog_client');
+const QRZClient = require('../qrz_client');
 const defaultConfig = require('../defaultConfig');
 
 const API_KEY = 'test-key-that-must-not-be-logged';
@@ -69,11 +70,17 @@ test('sends station_ids when configured', async (t) => {
   assert.deepStrictEqual(requests[0].body.station_ids, [1, 3]);
 });
 
-test('a failure reported with HTTP 200 gives no data and is not cached', async (t) => {
-  const { cache } = await setup(t, { body: { status: 'failed', reason: 'no station_profiles' } });
+test('a failure reported with HTTP 200 gives no data and is retried after a minute', async (t) => {
+  const { cache, requests } = await setup(t, { body: { status: 'failed', reason: 'no station_profiles' } });
   const spot = await cache.processSpot(makeSpot());
   assert.strictEqual(spot.wavelog_augmented_data, null);
-  assert.strictEqual(cache.cache.size, 0);
+  assert.deepStrictEqual(cache.getAllEnrichedData(), []);
+
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(requests.length, 1);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 61 * 1000 });
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(requests.length, 2);
 });
 
 test('keeps an explicit DXCC status from Wavelog', async (t) => {
@@ -133,6 +140,19 @@ test('a logged QSO invalidates that callsign only', async (t) => {
   assert.strictEqual(requests.length, 4);
 });
 
+test('a lookup in flight when a QSO is logged is not cached', async (t) => {
+  let cache;
+  const env = await setup(t, () => {
+    if (env.requests.length === 1) cache.invalidateCallsign('SM0ABC');
+    return { body: workedReply };
+  });
+  cache = env.cache;
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(cache.cache.size, 0);
+  await cache.processSpot(makeSpot());
+  assert.strictEqual(cache.cache.size, 1);
+});
+
 test('cached lookups expire after 30 minutes', async (t) => {
   const { cache, requests } = await setup(t, { body: workedReply });
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
@@ -164,6 +184,22 @@ test('the API key is not logged when a QSO is uploaded', async (t) => {
   assert.strictEqual(upload.body.key, API_KEY);
   assert.ok(logger.lines.some((l) => l.msg.includes('[REDACTED]')));
   assert.ok(!logger.lines.some((l) => l.msg.includes(API_KEY)));
+});
+
+test('a callsign lookup that fails with HTTP 200 returns null', async (t) => {
+  const { config, logger } = await setup(t, { body: { status: 'failed', reason: 'no station_profiles' } });
+  assert.strictEqual(await new WavelogClient(config, logger, null).lookupCallsign('SM0ABC'), null);
+});
+
+test('QRZ credentials are not logged on network errors', async (t) => {
+  const failLookup = (host, options, callback) => callback(Object.assign(new Error('no DNS'), { code: 'ENOTFOUND' }));
+  t.mock.method(require('dns'), 'lookup', failLookup);
+  const logger = quietLogger();
+  const client = new QRZClient({ qrz: { enabled: true, username: 'user', password: 'qrz-secret' } }, logger);
+  await client.lookup('SM0ABC');
+  client.sessionKey = 'session-secret';
+  await client.lookup('SM0ABC');
+  assert.deepStrictEqual(logger.lines.map((l) => l.msg), ['QRZ Login Error: ENOTFOUND', 'QRZ Lookup Error: ENOTFOUND']);
 });
 
 test('the UI shows a spot whose Wavelog lookup failed', () => {

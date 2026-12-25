@@ -8,6 +8,10 @@ const { WAVELOG_TIMEOUT_MS } = require('./wavelog_client');
 // in Wavelog, which WFI is never told about, show up on later spots.
 const CACHE_TTL_MS = 30 * 60 * 1000;
 
+// Lookups that Wavelog rejects are remembered briefly, so that a wrong setting
+// does not cost a request and an error line for every repeated spot.
+const FAILED_LOOKUP_TTL_MS = 60 * 1000;
+
 /**
  * AugmentedSpotCache class responsible for managing augmented spots.
  * It handles band determination, Wavelog enrichment, and cache size management.
@@ -25,6 +29,8 @@ class AugmentedSpotCache {
     this.logger = logger;
     this.config = config;
     this.wavelogClient = wavelogClient;
+
+    this.invalidations = 0; // Lets a lookup notice that a QSO was logged while it was in flight
 
     this.cacheHits = 0;
     this.cacheMisses = 0;
@@ -160,7 +166,7 @@ class AugmentedSpotCache {
 
       // Check if enriched data is already in the cache using Spot ID
       const cached = this.cache.get(spotId);
-      if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
+      if (cached && Date.now() - cached.cachedAt < (cached.data ? CACHE_TTL_MS : FAILED_LOOKUP_TTL_MS)) {
         this.logger.debug(`Augmented Spot Data Cache HIT for Spot ID: ${spotId}`);
         this.cacheHits++;
         return cached.data;
@@ -193,6 +199,7 @@ class AugmentedSpotCache {
       const baseURL = this.config.wavelogAPI.URL.replace(/\/$/, '');
       const fullURL = `${baseURL}/api/private_lookup`;
 
+      const invalidationsBefore = this.invalidations;
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), WAVELOG_TIMEOUT_MS);
       let response;
@@ -229,6 +236,8 @@ class AugmentedSpotCache {
       // fields and must not be read as "not worked, not confirmed".
       if (result.status === 'failed' || result.error) {
         this.logger.error(`Wavelog lookup failed for Spot ID: ${spotId} (${cleanedCallsign}): ${result.reason || result.error || 'no reason given'}`);
+        this.cache.set(spotId, { data: null, cachedAt: Date.now() });
+        this.ensureSizeLimit();
         return null;
       }
 
@@ -302,6 +311,11 @@ class AugmentedSpotCache {
   
       // Log the enriched data
       //console.log(`Enriched data for Spot ID: ${spotId} (${cleanedCallsign}):`, returner);
+
+      // The reply may predate a QSO logged during the lookup, so do not keep it
+      if (this.invalidations !== invalidationsBefore) {
+        return returner;
+      }
 
       // Cache the enriched data using Spot ID as the key
       this.cache.set(spotId, { data: returner, cachedAt: Date.now() });
@@ -379,7 +393,7 @@ class AugmentedSpotCache {
    * @returns {Array} - An array of enriched spot data objects.
    */
   getAllEnrichedData() {
-    return Array.from(this.cache.values(), (entry) => entry.data);
+    return Array.from(this.cache.values(), (entry) => entry.data).filter(Boolean);
   }
 
   /**
@@ -389,6 +403,7 @@ class AugmentedSpotCache {
    */
   invalidateCallsign(call) {
     if (!call) return;
+    this.invalidations++;
     const prefix = `${call.toUpperCase()}-`;
     for (const spotId of this.cache.keys()) {
       if (spotId.toUpperCase().startsWith(prefix)) {

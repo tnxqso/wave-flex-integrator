@@ -317,7 +317,13 @@ function updateUI(data) {
     document.getElementById('rotBearSP').innerText = data.bearing ? `${data.bearing}°` : '';
     document.getElementById('rotBearLP').innerText = data.bearing_lp ? `${data.bearing_lp}°` : '';
 
-    updateBadge(statusDxcc, data.dxcc_confirmed, "DXCC CNF", "NEW DXCC");
+    // Missing when the Wavelog lookup failed and only QRZ answered
+    if (data.dxcc_confirmed !== undefined) {
+        statusDxcc.style.display = 'flex';
+        updateBadge(statusDxcc, data.dxcc_confirmed, "DXCC CNF", "NEW DXCC");
+    } else {
+        statusDxcc.style.display = 'none';
+    }
 
     if (data.dxcc_confirmed_on_band_mode !== undefined) {
         statusSlot.style.display = 'flex';
